@@ -36,12 +36,12 @@ class $modify(RecDirector, CCDirector) {
 
 // Debug hotkey. TODO: replace with geode.custom-keybinds (keybinds-v2) dependency.
 class $modify(RecKeys, CCKeyboardDispatcher) {
-    bool dispatchKeyboardMSG(enumKeyCodes key, bool down, bool repeat) {
+    bool dispatchKeyboardMSG(enumKeyCodes key, bool down, bool repeat, double time) {
         if (down && !repeat && key == KEY_F9) { // TODO: map from "record-hotkey" setting
             rec::Recorder::get().toggle();
             return true;
         }
-        return CCKeyboardDispatcher::dispatchKeyboardMSG(key, down, repeat);
+        return CCKeyboardDispatcher::dispatchKeyboardMSG(key, down, repeat, time);
     }
 };
 
