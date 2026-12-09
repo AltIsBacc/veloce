@@ -1,4 +1,4 @@
-# Internal Screen Recorder
+# Veloce
 
 Records the game in real time from inside the process.
 

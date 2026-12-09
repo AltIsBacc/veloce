@@ -1,4 +1,4 @@
-# Internal Screen Recorder
+# Veloce
 Geode mod: in-process, real-time screen recorder for Windows and Android.
 
 - Windows: frames are read back from GL and piped to ffmpeg (NVENC / AMF / QSV, libx264 fallback).

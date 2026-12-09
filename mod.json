@@ -4,8 +4,8 @@
 		"win": "2.2074",
 		"android": "2.2074"
 	},
-	"id": "altisbacc.screen-recorder",
-	"name": "Internal Screen Recorder",
+	"id": "altisbacc.veloce",
+	"name": "Veloce",
 	"version": "v0.1.0",
 	"developer": "altisbacc",
 	"description": "Records the game from inside the process in real time. Windows encodes with ffmpeg, Android with the hardware MediaCodec encoder.",

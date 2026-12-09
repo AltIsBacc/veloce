@@ -1,4 +1,4 @@
-# Internal Screen Recorder – plan
+# Veloce – plan
 
 ## Structure
 `src/core` is platform independent: `Recorder` (start/stop, output name, settings), `Pacer` (wall-clock slots),
