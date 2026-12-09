@@ -59,11 +59,6 @@ void RecordButton::detach() {
     m_attached = false;
 }
 
-void RecordButton::shutdown() {
-    s_enabled = false;
-    if (s_instance) s_instance->detach();
-}
-
 void RecordButton::layout() {
     auto win = CCDirector::get()->getWinSize();
     constexpr float margin = 8.f;

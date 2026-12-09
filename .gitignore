@@ -30,3 +30,6 @@ CMakeUserPresets.json
 # Other
 .cache/
 __pycache__/
+
+# Git
+*.patch

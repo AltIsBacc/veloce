@@ -6,7 +6,6 @@ namespace rec {
     public:
         static void setEnabled(bool enabled);
         static void renderFrame();
-        static void shutdown();
 
         bool ccTouchBegan(cocos2d::CCTouch* touch, cocos2d::CCEvent* event) override;
 

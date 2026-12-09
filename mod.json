@@ -48,9 +48,9 @@
 			"default": { "win": false, "android": true }
 		},
 		"record-hotkey": {
-			"name": "Toggle hotkey (debug)",
-			"description": "Key code name, e.g. F9. Replace with keybinds-v2 later.",
-			"type": "string",
+			"name": "Toggle hotkey",
+			"type": "keybind",
+			"category": "universal",
 			"default": "F9"
 		}
 	}

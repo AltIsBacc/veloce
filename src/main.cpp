@@ -1,5 +1,4 @@
 #include <Geode/Geode.hpp>
-#include <Geode/modify/CCKeyboardDispatcher.hpp>
 #include "core/RecordButton.hpp"
 #include "core/Recorder.hpp"
 
@@ -34,25 +33,13 @@ class $modify(RecDirector, CCDirector) {
 };
 #endif
 
-// Debug hotkey. TODO: replace with geode.custom-keybinds (keybinds-v2) dependency.
-class $modify(RecKeys, CCKeyboardDispatcher) {
-    bool dispatchKeyboardMSG(enumKeyCodes key, bool down, bool repeat, double time) {
-        if (down && !repeat && key == KEY_F9) { // TODO: map from "record-hotkey" setting
-            rec::Recorder::get().toggle();
-            return true;
-        }
-        return CCKeyboardDispatcher::dispatchKeyboardMSG(key, down, repeat, time);
-    }
-};
-
 $on_mod(Loaded) {
     rec::RecordButton::setEnabled(Mod::get()->getSettingValue<bool>("show-button"));
     listenForSettingChanges<bool>("show-button", [](bool enabled) {
         rec::RecordButton::setEnabled(enabled);
     });
-}
-
-$on_mod(Unloaded) {
-    rec::Recorder::get().stop();
-    rec::RecordButton::shutdown();
+    listenForKeybindSettingPresses("record-hotkey", [](Keybind const&, bool down, bool repeat, double) {
+        if (down && !repeat) rec::Recorder::get().toggle();
+        return true;
+    });
 }
