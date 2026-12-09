@@ -1,0 +1,57 @@
+{
+	"geode": "4.0.0",
+	"gd": {
+		"win": "2.2074",
+		"android": "2.2074"
+	},
+	"id": "altisbacc.screen-recorder",
+	"name": "Internal Screen Recorder",
+	"version": "v0.1.0",
+	"developer": "altisbacc",
+	"description": "Records the game from inside the process in real time. Windows encodes with ffmpeg, Android with the hardware MediaCodec encoder.",
+	"tags": ["utility", "offline"],
+	"settings": {
+		"ffmpeg-path": {
+			"name": "ffmpeg path",
+			"description": "Path to ffmpeg.exe. Leave empty to use ffmpeg from PATH.",
+			"type": "file",
+			"platforms": ["win"],
+			"control": { "dialog": "open", "filters": [{ "files": ["*.exe"], "description": "ffmpeg executable" }] },
+			"default": ""
+		},
+		"output-dir": {
+			"name": "Output folder",
+			"type": "file",
+			"control": { "dialog": "folder" },
+			"default": "{mod_save_dir}/recordings"
+		},
+		"encoder": {
+			"name": "Encoder",
+			"description": "auto = first working hardware encoder, falls back to libx264.",
+			"platforms": ["win"],
+			"type": "string",
+			"default": "auto",
+			"one-of": ["auto", "nvenc", "amf", "qsv", "software"]
+		},
+		"codec": {
+			"name": "Codec",
+			"type": "string",
+			"default": "h264",
+			"one-of": ["h264", "hevc"]
+		},
+		"fps": { "name": "FPS", "type": "int", "default": 60, "min": 15, "max": 240 },
+		"bitrate-mbps": { "name": "Bitrate (Mbps)", "type": "int", "default": { "win": 30, "android": 16 }, "min": 1, "max": 200 },
+		"show-button": {
+			"name": "On-screen record button",
+			"description": "Small button in the corner of the screen that starts and stops recording. It is drawn after capture, so it is not in the video.",
+			"type": "bool",
+			"default": { "win": false, "android": true }
+		},
+		"record-hotkey": {
+			"name": "Toggle hotkey (debug)",
+			"description": "Key code name, e.g. F9. Replace with keybinds-v2 later.",
+			"type": "string",
+			"default": "F9"
+		}
+	}
+}
