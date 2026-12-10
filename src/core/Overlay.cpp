@@ -13,6 +13,10 @@ namespace {
     bool s_enabled = false;
     Overlay* s_instance = nullptr;
 
+    constexpr unsigned int kTouchBegan = 0;
+    constexpr unsigned int kTouchMoved = 1;
+    constexpr unsigned int kTouchEnded = 2;
+
     constexpr float kMargin = 8.f;
     constexpr float kDragThreshold = 6.f;
     constexpr float kPanelW = 260.f;
@@ -285,7 +289,7 @@ void Overlay::buildPanel() {
 
 void Overlay::setEnabled(bool enabled) {
     s_enabled = enabled;
-    if (!enabled && s_instance) s_instance->detach();
+    if (!enabled && s_instance) s_instance->cancelTouch();
 }
 
 void Overlay::renderFrame() {
@@ -293,19 +297,43 @@ void Overlay::renderFrame() {
     if (auto o = instance()) o->render();
 }
 
-void Overlay::attach() {
-    if (m_attached) return;
-    CCDirector::get()->getTouchDispatcher()->addTargetedDelegate(this, -9999, true);
-    m_attached = true;
+bool Overlay::handleTouches(CCSet* touches, unsigned int type) {
+    if (!s_enabled || !s_instance || !touches) return false;
+    return s_instance->dispatch(touches, type);
 }
 
-void Overlay::detach() {
-    if (!m_attached) return;
-    CCDirector::get()->getTouchDispatcher()->removeDelegate(this);
-    m_attached = false;
+bool Overlay::dispatch(CCSet* touches, unsigned int type) {
+    std::vector<CCTouch*> list;
+    for (auto it = touches->begin(); it != touches->end(); ++it) list.push_back(static_cast<CCTouch*>(*it));
+    if (list.empty()) return false;
+
+    for (auto touch : list) {
+        bool consumed = false;
+        if (type == kTouchBegan) {
+            if (m_touchId < 0 && touchBegan(touch)) {
+                m_touchId = touch->getID();
+                consumed = true;
+            }
+        } else if (touch->getID() == m_touchId) {
+            consumed = true;
+            if (type == kTouchMoved) {
+                touchMoved(touch);
+            } else {
+                if (type == kTouchEnded) touchEnded(touch);
+                else cancelTouch();
+                m_touchId = -1;
+            }
+        }
+        if (consumed) touches->removeObject(touch);
+    }
+    return touches->count() == 0;
+}
+
+void Overlay::cancelTouch() {
     m_drag = Drag::None;
     m_pressed = -1;
     m_bubbleHeld = false;
+    m_touchId = -1;
 }
 
 void Overlay::layout(float dt) {
@@ -379,15 +407,13 @@ void Overlay::animate(float dt) {
 }
 
 void Overlay::render() {
-    attach();
     float dt = std::min(CCDirector::get()->getActualDeltaTime(), 0.1f);
     layout(dt);
     animate(dt);
     this->visit();
 }
 
-bool Overlay::ccTouchBegan(CCTouch* touch, CCEvent*) {
-    if (!s_enabled) return false;
+bool Overlay::touchBegan(CCTouch* touch) {
     auto p = touch->getLocation();
     m_touchStart = p;
     m_dragged = false;
@@ -417,7 +443,7 @@ bool Overlay::ccTouchBegan(CCTouch* touch, CCEvent*) {
     return true;
 }
 
-void Overlay::ccTouchMoved(CCTouch* touch, CCEvent*) {
+void Overlay::touchMoved(CCTouch* touch) {
     if (m_drag == Drag::None) return;
     auto p = touch->getLocation();
     if (!m_dragged && ccpDistance(p, m_touchStart) < kDragThreshold) return;
@@ -426,7 +452,7 @@ void Overlay::ccTouchMoved(CCTouch* touch, CCEvent*) {
     else m_panelPos = clampToScreen(p - m_grab, m_panelSize);
 }
 
-void Overlay::ccTouchEnded(CCTouch* touch, CCEvent*) {
+void Overlay::touchEnded(CCTouch* touch) {
     auto drag = std::exchange(m_drag, Drag::None);
     auto pressed = std::exchange(m_pressed, -1);
     m_bubbleHeld = false;
@@ -447,12 +473,6 @@ void Overlay::ccTouchEnded(CCTouch* touch, CCEvent*) {
     } else if (drag == Drag::Bubble) {
         m_open = true;
     }
-}
-
-void Overlay::ccTouchCancelled(CCTouch*, CCEvent*) {
-    m_drag = Drag::None;
-    m_pressed = -1;
-    m_bubbleHeld = false;
 }
 
 }

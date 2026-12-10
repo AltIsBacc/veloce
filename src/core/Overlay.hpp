@@ -5,15 +5,12 @@
 #include <vector>
 
 namespace rec {
-    class Overlay : public cocos2d::CCNode, public cocos2d::CCTouchDelegate {
+    class Overlay : public cocos2d::CCNode {
     public:
         static void setEnabled(bool enabled);
         static void renderFrame();
 
-        bool ccTouchBegan(cocos2d::CCTouch* touch, cocos2d::CCEvent* event) override;
-        void ccTouchMoved(cocos2d::CCTouch* touch, cocos2d::CCEvent* event) override;
-        void ccTouchEnded(cocos2d::CCTouch* touch, cocos2d::CCEvent* event) override;
-        void ccTouchCancelled(cocos2d::CCTouch* touch, cocos2d::CCEvent* event) override;
+        static bool handleTouches(cocos2d::CCSet* touches, unsigned int type);
 
     private:
         enum class Drag { None, Bubble, Panel };
@@ -39,8 +36,11 @@ namespace rec {
         void render();
         void layout(float dt);
         void animate(float dt);
-        void attach();
-        void detach();
+        bool dispatch(cocos2d::CCSet* touches, unsigned int type);
+        bool touchBegan(cocos2d::CCTouch* touch);
+        void touchMoved(cocos2d::CCTouch* touch);
+        void touchEnded(cocos2d::CCTouch* touch);
+        void cancelTouch();
         void buildBubble();
         void buildPanel();
         void addWidget(cocos2d::CCRect rect, float scale, std::function<void()> onTap, std::function<void(Widget&)> update);
@@ -80,7 +80,7 @@ namespace rec {
         bool m_open = false;
         bool m_placed = false;
         bool m_dragged = false;
-        bool m_attached = false;
+        int m_touchId = -1;
         int m_shownSecond = -1;
         bool m_shownRecording = false;
     };

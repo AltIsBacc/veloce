@@ -11,6 +11,15 @@ namespace {
     }
 }
 
+#include <Geode/modify/CCTouchDispatcher.hpp>
+
+class $modify(RecTouchDispatcher, CCTouchDispatcher) {
+    void touches(CCSet* touches, CCEvent* event, unsigned int type) {
+        if (rec::Overlay::handleTouches(touches, type)) return;
+        CCTouchDispatcher::touches(touches, event, type);
+    }
+};
+
 #ifdef GEODE_IS_WINDOWS
 #include <Geode/modify/CCEGLView.hpp>
 
