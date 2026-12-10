@@ -1,6 +1,8 @@
 #pragma once
 #include "../../core/Backend.hpp"
+#include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <thread>
@@ -20,11 +22,14 @@ namespace rec {
         void submit(int64_t ptsUs) override;
         void stop(int64_t endPtsUs) override;
         bool ok() const override { return !m_failed; }
+        uint64_t dropped() const override { return m_dropped; }
 
     private:
         bool openCodec(Config const& cfg, int w, int h, bool highProfile);
         bool openGl();
         void closeGl();
+        void renderLoop();
+        void stopRender();
         void drainLoop();
         bool openAudio(int sampleRate);
         void audioLoop();
@@ -33,6 +38,16 @@ namespace rec {
         void startMuxerIfReady();
         void writeSample(int track, uint8_t const* data, int32_t offset, int32_t size, int64_t ptsUs, uint32_t flags);
         void release();
+
+        static constexpr size_t kSlots = 3;
+
+        struct Slot {
+            unsigned tex = 0;
+            void* acquire = nullptr;
+            void* release = nullptr;
+            int64_t ptsUs = 0;
+            bool filled = false;
+        };
 
         struct PendingSample {
             int track = -1;
@@ -61,16 +76,24 @@ namespace rec {
         void* m_gameCtx = nullptr;
         bool m_hasFence = false;
         unsigned m_program = 0;
-        unsigned m_tex = 0;
+        std::array<Slot, kSlots> m_slots;
+        size_t m_prod = 0;
+        uint32_t m_frameNo = 0;
+        bool m_sizeOk = true;
+        std::mutex m_frameMtx;
+        std::condition_variable m_frameCv;
+        bool m_renderStop = false;
         int m_texLoc = -1;
         int m_posLoc = -1;
         int m_srcW = 0, m_srcH = 0;
         int m_encW = 0, m_encH = 0;
 
+        std::thread m_render;
         std::thread m_drain;
         std::thread m_audioThread;
         std::atomic_bool m_stopping = false;
         std::atomic_bool m_failed = false;
+        std::atomic<uint64_t> m_dropped = 0;
         std::atomic<int64_t> m_deadlineMs = 0;
     };
 }

@@ -15,6 +15,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <utility>
 
 using namespace geode::prelude;
 
@@ -27,6 +28,7 @@ namespace {
     constexpr int kAacProfileLc = 2;
     constexpr int kAudioBitrate = 192'000;
     constexpr size_t kAudioChunk = 1024;
+    constexpr uint32_t kSizeCheckMask = 63;
 
     using CreateInputSurfaceFn = media_status_t (*)(AMediaCodec*, ANativeWindow**);
     using SignalEosFn = media_status_t (*)(AMediaCodec*);
@@ -169,6 +171,17 @@ bool MediaCodecBackend::start(Config const& cfg, std::filesystem::path const& ou
     m_audioTrack = -1;
     m_muxStarted = false;
     m_pending.clear();
+    m_prod = 0;
+    m_frameNo = 0;
+    m_sizeOk = true;
+    m_dropped = 0;
+    m_renderStop = false;
+    for (auto& s : m_slots) {
+        s.acquire = nullptr;
+        s.release = nullptr;
+        s.filled = false;
+    }
+    m_render = std::thread([this] { renderLoop(); });
     m_drain = std::thread([this] { drainLoop(); });
     if (m_audioOn) m_audioThread = std::thread([this] { audioLoop(); });
     return true;
@@ -272,13 +285,15 @@ bool MediaCodecBackend::openGl() {
     if (good) {
         m_posLoc = glGetAttribLocation(m_program, "p");
         m_texLoc = glGetUniformLocation(m_program, "t");
-        glGenTextures(1, &m_tex);
-        glBindTexture(GL_TEXTURE_2D, m_tex);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, m_srcW, m_srcH, 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        for (auto& slot : m_slots) {
+            glGenTextures(1, &slot.tex);
+            glBindTexture(GL_TEXTURE_2D, slot.tex);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, m_srcW, m_srcH, 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        }
         glFinish();
     } else {
         log::error("Blit shader failed to build");
@@ -292,57 +307,122 @@ void MediaCodecBackend::submit(int64_t ptsUs) {
     if (m_failed || !m_ctx) return;
 
     auto dpy = (EGLDisplay)m_dpy;
-    auto curCtx = eglGetCurrentContext();
-    auto curDraw = eglGetCurrentSurface(EGL_DRAW);
-    auto curRead = eglGetCurrentSurface(EGL_READ);
-    if (curCtx != (EGLContext)m_gameCtx || curDraw == EGL_NO_SURFACE) {
+    auto draw = eglGetCurrentSurface(EGL_DRAW);
+    if (draw == EGL_NO_SURFACE || eglGetCurrentContext() != (EGLContext)m_gameCtx) {
         log::error("Game EGL context changed");
         m_failed = true;
         return;
     }
 
-    EGLint sw = 0, sh = 0;
-    eglQuerySurface(dpy, curDraw, EGL_WIDTH, &sw);
-    eglQuerySurface(dpy, curDraw, EGL_HEIGHT, &sh);
-    if (sw != m_srcW || sh != m_srcH) return;
+    if (!m_sizeOk || (m_frameNo++ & kSizeCheckMask) == 0) {
+        EGLint sw = 0, sh = 0;
+        eglQuerySurface(dpy, draw, EGL_WIDTH, &sw);
+        eglQuerySurface(dpy, draw, EGL_HEIGHT, &sh);
+        m_sizeOk = sw == m_srcW && sh == m_srcH;
+    }
+    if (!m_sizeOk) return;
+
+    Slot& slot = m_slots[m_prod];
+    void* release = nullptr;
+    {
+        std::lock_guard l(m_frameMtx);
+        if (slot.filled) {
+            m_dropped++;
+            return;
+        }
+        release = std::exchange(slot.release, nullptr);
+    }
+    if (release) {
+        s_waitSync(dpy, release, 0);
+        s_destroySync(dpy, release);
+    }
 
     GLint prevTex = 0;
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex);
-    glBindTexture(GL_TEXTURE_2D, m_tex);
+    glBindTexture(GL_TEXTURE_2D, slot.tex);
     glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, m_srcW, m_srcH);
     glBindTexture(GL_TEXTURE_2D, (GLuint)prevTex);
 
-    EGLSyncKHR sync = EGL_NO_SYNC_KHR;
-    if (m_hasFence) {
-        sync = s_createSync(dpy, EGL_SYNC_FENCE_KHR, nullptr);
-        glFlush();
-    } else {
-        glFinish();
-    }
+    EGLSyncKHR sync = m_hasFence ? s_createSync(dpy, EGL_SYNC_FENCE_KHR, nullptr) : EGL_NO_SYNC_KHR;
+    if (sync != EGL_NO_SYNC_KHR) glFlush();
+    else glFinish();
 
-    if (!eglMakeCurrent(dpy, (EGLSurface)m_surf, (EGLSurface)m_surf, (EGLContext)m_ctx)) {
-        if (sync != EGL_NO_SYNC_KHR) s_destroySync(dpy, sync);
+    {
+        std::lock_guard l(m_frameMtx);
+        slot.acquire = sync;
+        slot.ptsUs = ptsUs;
+        slot.filled = true;
+    }
+    m_frameCv.notify_one();
+    m_prod = (m_prod + 1) % kSlots;
+}
+
+void MediaCodecBackend::renderLoop() {
+    auto dpy = (EGLDisplay)m_dpy;
+    auto surf = (EGLSurface)m_surf;
+    if (!eglMakeCurrent(dpy, surf, surf, (EGLContext)m_ctx)) {
+        log::error("Cannot bind encoder EGL context");
         m_failed = true;
         return;
     }
-    if (sync != EGL_NO_SYNC_KHR) {
-        s_waitSync(dpy, sync, 0);
-        s_destroySync(dpy, sync);
-    }
 
-    glViewport(0, 0, m_encW, m_encH);
+    glDisable(GL_DITHER);
     glUseProgram(m_program);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, m_tex);
     glUniform1i(m_texLoc, 0);
+    glViewport(0, 0, m_encW, m_encH);
     glEnableVertexAttribArray(m_posLoc);
     glVertexAttribPointer(m_posLoc, 2, GL_FLOAT, GL_FALSE, 0, kQuad);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
-    if (s_presentationTime) s_presentationTime(dpy, (EGLSurface)m_surf, ptsUs * 1000);
-    eglSwapBuffers(dpy, (EGLSurface)m_surf);
+    size_t next = 0;
+    while (true) {
+        Slot& slot = m_slots[next];
+        void* acquire = nullptr;
+        int64_t ptsUs = 0;
+        {
+            std::unique_lock l(m_frameMtx);
+            m_frameCv.wait(l, [&] { return slot.filled || m_renderStop; });
+            if (!slot.filled) break;
+            acquire = std::exchange(slot.acquire, nullptr);
+            ptsUs = slot.ptsUs;
+        }
+        if (acquire) {
+            s_waitSync(dpy, acquire, 0);
+            s_destroySync(dpy, acquire);
+        }
 
-    eglMakeCurrent(dpy, curDraw, curRead, curCtx);
+        glBindTexture(GL_TEXTURE_2D, slot.tex);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+        EGLSyncKHR release = m_hasFence ? s_createSync(dpy, EGL_SYNC_FENCE_KHR, nullptr) : EGL_NO_SYNC_KHR;
+        if (release == EGL_NO_SYNC_KHR) glFinish();
+
+        if (s_presentationTime) s_presentationTime(dpy, surf, ptsUs * 1000);
+        bool swapped = eglSwapBuffers(dpy, surf);
+
+        {
+            std::lock_guard l(m_frameMtx);
+            slot.release = release;
+            slot.filled = false;
+        }
+        if (!swapped) {
+            log::error("Encoder surface swap failed");
+            m_failed = true;
+            break;
+        }
+        next = (next + 1) % kSlots;
+    }
+
+    eglMakeCurrent(dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+}
+
+void MediaCodecBackend::stopRender() {
+    {
+        std::lock_guard l(m_frameMtx);
+        m_renderStop = true;
+    }
+    m_frameCv.notify_one();
+    if (m_render.joinable()) m_render.join();
 }
 
 void MediaCodecBackend::drainLoop() {
@@ -447,7 +527,6 @@ bool MediaCodecBackend::openAudio(int sampleRate) {
 
 void MediaCodecBackend::audioLoop() {
     auto& capture = AudioCapture::get();
-    std::vector<float> pcm(kAudioChunk * AudioCapture::kChannels);
     int64_t framesIn = 0;
     bool inputDone = false;
     bool outputDone = false;
@@ -495,7 +574,7 @@ void MediaCodecBackend::audioLoop() {
             bool live = capture.active();
             size_t avail = capture.available();
             bool ending = !live && avail == 0;
-            if (avail > 0 || ending) {
+            if (avail >= kAudioChunk || !live) {
                 ssize_t ib = AMediaCodec_dequeueInputBuffer(m_audioCodec, 2000);
                 if (ib >= 0) {
                     int64_t pts = framesIn * 1'000'000 / m_audioRate;
@@ -506,10 +585,7 @@ void MediaCodecBackend::audioLoop() {
                         size_t cap = 0;
                         uint8_t* in = AMediaCodec_getInputBuffer(m_audioCodec, ib, &cap);
                         size_t frameBytes = AudioCapture::kChannels * sizeof(int16_t);
-                        size_t n = in ? capture.read(pcm.data(), std::min(kAudioChunk, cap / frameBytes)) : 0;
-                        auto* out = reinterpret_cast<int16_t*>(in);
-                        for (size_t i = 0; i < n * AudioCapture::kChannels; i++)
-                            out[i] = (int16_t)(std::clamp(pcm[i], -1.f, 1.f) * 32767.f);
+                        size_t n = in ? capture.readS16(reinterpret_cast<int16_t*>(in), std::min(kAudioChunk * 4, cap / frameBytes)) : 0;
                         AMediaCodec_queueInputBuffer(m_audioCodec, ib, 0, n * frameBytes, pts, 0);
                         framesIn += n;
                     }
@@ -519,7 +595,8 @@ void MediaCodecBackend::audioLoop() {
         }
 
         drainOutput();
-        if (!progressed && !outputDone && !error) std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        if (!progressed && !outputDone && !error)
+            std::this_thread::sleep_for(std::chrono::milliseconds(inputDone ? 2 : 8));
     }
 
     if (error) log::error("Audio encoder failed, continuing without audio");
@@ -528,6 +605,7 @@ void MediaCodecBackend::audioLoop() {
 
 void MediaCodecBackend::stop(int64_t) {
     if (!m_codec) return;
+    stopRender();
     m_deadlineMs = nowMs() + 3000;
     m_stopping = true;
     if (m_signalEos) ((SignalEosFn)m_signalEos)(m_codec);
@@ -545,11 +623,21 @@ void MediaCodecBackend::closeGl() {
 
     if (m_ctx && m_surf && eglMakeCurrent(dpy, (EGLSurface)m_surf, (EGLSurface)m_surf, (EGLContext)m_ctx)) {
         if (m_program) glDeleteProgram(m_program);
-        if (m_tex) glDeleteTextures(1, &m_tex);
+        for (auto& slot : m_slots)
+            if (slot.tex) glDeleteTextures(1, &slot.tex);
         eglMakeCurrent(dpy, prevDraw, prevRead, prevCtx);
     }
     m_program = 0;
-    m_tex = 0;
+    for (auto& slot : m_slots) {
+        slot.tex = 0;
+        if (s_destroySync) {
+            if (slot.acquire) s_destroySync(dpy, slot.acquire);
+            if (slot.release) s_destroySync(dpy, slot.release);
+        }
+        slot.acquire = nullptr;
+        slot.release = nullptr;
+        slot.filled = false;
+    }
     if (m_surf) eglDestroySurface(dpy, (EGLSurface)m_surf);
     if (m_ctx) eglDestroyContext(dpy, (EGLContext)m_ctx);
     m_surf = nullptr;
@@ -557,6 +645,7 @@ void MediaCodecBackend::closeGl() {
 }
 
 void MediaCodecBackend::release() {
+    stopRender();
     if (m_drain.joinable() || m_audioThread.joinable()) {
         m_stopping = true;
         m_deadlineMs = nowMs();

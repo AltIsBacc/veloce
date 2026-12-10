@@ -24,6 +24,7 @@ namespace rec {
         void markSync();
         size_t available() const;
         size_t read(float* dst, size_t maxFrames);
+        size_t readS16(int16_t* dst, size_t maxFrames);
 
         void push(float const* in, unsigned int frames, int channels);
 

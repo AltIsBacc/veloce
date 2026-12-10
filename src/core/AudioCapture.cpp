@@ -21,6 +21,10 @@ namespace {
         return FMOD_OK;
     }
 
+    int16_t toS16(float v) {
+        return (int16_t)(std::clamp(v, -1.f, 1.f) * 32767.f);
+    }
+
     FMOD_RESULT F_CALL onShouldProcess(FMOD_DSP_STATE*, FMOD_BOOL, unsigned int, FMOD_CHANNELMASK, int, FMOD_SPEAKERMODE) {
         return FMOD_OK;
     }
@@ -107,11 +111,33 @@ size_t AudioCapture::read(float* dst, size_t maxFrames) {
     return n;
 }
 
+size_t AudioCapture::readS16(int16_t* dst, size_t maxFrames) {
+    uint64_t r = std::max(m_read.load(std::memory_order_relaxed), m_sync.load(std::memory_order_acquire));
+    uint64_t w = m_written.load(std::memory_order_acquire);
+    size_t n = w > r ? (size_t)std::min<uint64_t>(w - r, maxFrames) : 0;
+    size_t first = std::min(n, kRingFrames - (size_t)(r & kMask));
+    float const* src = m_ring.data() + (size_t)(r & kMask) * kChannels;
+    for (size_t i = 0; i < first * kChannels; i++) dst[i] = toS16(src[i]);
+    src = m_ring.data();
+    dst += first * kChannels;
+    for (size_t i = 0; i < (n - first) * kChannels; i++) dst[i] = toS16(src[i]);
+    m_read.store(r + n, std::memory_order_release);
+    return n;
+}
+
 void AudioCapture::push(float const* in, unsigned int frames, int channels) {
     uint64_t w = m_written.load(std::memory_order_relaxed);
     uint64_t r = m_read.load(std::memory_order_acquire);
     if (frames > kRingFrames - (w - r)) {
         m_dropped += frames;
+        return;
+    }
+    if (in && channels == kChannels) {
+        size_t start = (size_t)(w & kMask);
+        size_t first = std::min<size_t>(frames, kRingFrames - start);
+        std::memcpy(m_ring.data() + start * kChannels, in, first * kChannels * sizeof(float));
+        std::memcpy(m_ring.data(), in + first * kChannels, (frames - first) * kChannels * sizeof(float));
+        m_written.store(w + frames, std::memory_order_release);
         return;
     }
     for (unsigned int i = 0; i < frames; i++) {
