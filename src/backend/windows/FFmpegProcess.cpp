@@ -51,8 +51,52 @@ bool FFmpegProcess::write(uint8_t const* data, size_t size) {
     return true;
 }
 
-void FFmpegProcess::close() {
+void FFmpegProcess::closeInput() {
     if (m_stdinWr) { CloseHandle((HANDLE)m_stdinWr); m_stdinWr = nullptr; }
+}
+
+std::string FFmpegProcess::createAudioPipe() {
+    auto name = L"\\\\.\\pipe\\veloce-audio-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
+    HANDLE h = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_OUTBOUND, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 1 << 20, 0, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return {};
+    m_audioPipe = h;
+    m_audioName = name;
+    m_audioConnected = false;
+    return geode::utils::string::wideToUtf8(name);
+}
+
+bool FFmpegProcess::connectAudio() {
+    if (!m_audioPipe) return false;
+    bool ok = ConnectNamedPipe((HANDLE)m_audioPipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED;
+    m_audioConnected = ok;
+    return ok;
+}
+
+bool FFmpegProcess::writeAudio(uint8_t const* data, size_t size) {
+    while (size) {
+        DWORD n = 0;
+        if (!WriteFile((HANDLE)m_audioPipe, data, (DWORD)std::min<size_t>(size, 1u << 20), &n, nullptr)) return false;
+        data += n; size -= n;
+    }
+    return true;
+}
+
+void FFmpegProcess::unblockAudio() {
+    if (!m_audioPipe || m_audioConnected) return;
+    HANDLE c = CreateFileW(m_audioName.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (c != INVALID_HANDLE_VALUE) CloseHandle(c);
+}
+
+void FFmpegProcess::finishAudio(bool flush) {
+    if (!m_audioPipe) return;
+    if (flush && m_audioConnected) FlushFileBuffers((HANDLE)m_audioPipe);
+    CloseHandle((HANDLE)m_audioPipe);
+    m_audioPipe = nullptr;
+}
+
+void FFmpegProcess::close() {
+    finishAudio(false);
+    closeInput();
     if (m_process) {
         WaitForSingleObject((HANDLE)m_process, 15000); // let ffmpeg finalize the file
         CloseHandle((HANDLE)m_process); m_process = nullptr;

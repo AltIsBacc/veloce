@@ -14,6 +14,7 @@ Config loadConfig() {
     c.codec = mod->getSettingValue<std::string>("codec");
     c.fps = (int)mod->getSettingValue<int64_t>("fps");
     c.bitrateMbps = (int)mod->getSettingValue<int64_t>("bitrate-mbps");
+    c.audio = mod->getSettingValue<bool>("record-audio");
 #ifdef GEODE_IS_WINDOWS
     c.ffmpeg = mod->getSettingValue<asp::fs::Path>("ffmpeg-path").toStdPath().unwrapOrDefault();
     if (c.ffmpeg.empty()) c.ffmpeg = "ffmpeg";

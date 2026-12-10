@@ -40,6 +40,12 @@
 		},
 		"fps": { "name": "FPS", "type": "int", "default": 60, "min": 15, "max": 240 },
 		"bitrate-mbps": { "name": "Bitrate (Mbps)", "type": "int", "default": { "win": 30, "android": 16 }, "min": 1, "max": 200 },
+		"record-audio": {
+			"name": "Record audio",
+			"description": "Captures the game's audio output and muxes it into the video.",
+			"type": "bool",
+			"default": true
+		},
 		"show-button": {
 			"name": "Floating overlay",
 			"description": "Draggable bubble that opens a panel to configure and start recording. It is drawn after capture, so it is not in the video.",

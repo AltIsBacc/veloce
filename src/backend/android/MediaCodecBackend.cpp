@@ -1,4 +1,5 @@
 #include "MediaCodecBackend.hpp"
+#include "../../core/AudioCapture.hpp"
 #include <Geode/Geode.hpp>
 
 #include <EGL/egl.h>
@@ -23,6 +24,9 @@ namespace {
     constexpr int kBitrateModeVbr = 1;
     constexpr int kBufferFlagCodecConfig = 2;
     constexpr int kBufferFlagEndOfStream = 4;
+    constexpr int kAacProfileLc = 2;
+    constexpr int kAudioBitrate = 192'000;
+    constexpr size_t kAudioChunk = 1024;
 
     using CreateInputSurfaceFn = media_status_t (*)(AMediaCodec*, ANativeWindow**);
     using SignalEosFn = media_status_t (*)(AMediaCodec*);
@@ -151,11 +155,22 @@ bool MediaCodecBackend::start(Config const& cfg, std::filesystem::path const& ou
         return false;
     }
 
+    m_audioOn = false;
+    if (cfg.audio) {
+        m_audioRate = cfg.audioRate;
+        m_audioOn = openAudio(m_audioRate);
+        if (!m_audioOn) log::warn("AAC encoder unavailable, recording video only");
+    }
+
     log::info("MediaCodec encoding {}x{} (source {}x{})", m_encW, m_encH, m_srcW, m_srcH);
     m_stopping = false;
     m_failed = false;
     m_track = -1;
+    m_audioTrack = -1;
+    m_muxStarted = false;
+    m_pending.clear();
     m_drain = std::thread([this] { drainLoop(); });
+    if (m_audioOn) m_audioThread = std::thread([this] { audioLoop(); });
     return true;
 }
 
@@ -340,15 +355,15 @@ void MediaCodecBackend::drainLoop() {
             if (!(info.flags & kBufferFlagCodecConfig) && info.size > 0 && m_track >= 0) {
                 size_t cap = 0;
                 if (uint8_t* buf = AMediaCodec_getOutputBuffer(m_codec, i, &cap))
-                    AMediaMuxer_writeSampleData(m_muxer, m_track, buf, &info);
+                    writeSample(m_track, buf, info.offset, info.size, info.presentationTimeUs, info.flags);
             }
             AMediaCodec_releaseOutputBuffer(m_codec, i, false);
             if (eos) break;
         } else if (i == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
             AMediaFormat* f = AMediaCodec_getOutputFormat(m_codec);
-            m_track = AMediaMuxer_addTrack(m_muxer, f);
+            bool added = addTrack(f, m_track);
             AMediaFormat_delete(f);
-            if (m_track < 0 || AMediaMuxer_start(m_muxer) != AMEDIA_OK) {
+            if (!added || m_failed) {
                 log::error("Muxer failed to start");
                 m_failed = true;
                 break;
@@ -366,12 +381,158 @@ void MediaCodecBackend::drainLoop() {
     }
 }
 
+bool MediaCodecBackend::addTrack(AMediaFormat* format, int& track) {
+    std::lock_guard l(m_muxMtx);
+    track = AMediaMuxer_addTrack(m_muxer, format);
+    if (track < 0) return false;
+    startMuxerIfReady();
+    return true;
+}
+
+void MediaCodecBackend::startMuxerIfReady() {
+    if (m_muxStarted || m_track < 0 || (m_audioOn && m_audioTrack < 0)) return;
+    if (AMediaMuxer_start(m_muxer) != AMEDIA_OK) {
+        m_failed = true;
+        return;
+    }
+    m_muxStarted = true;
+    for (auto& p : m_pending) {
+        AMediaCodecBufferInfo info{0, (int32_t)p.data.size(), p.ptsUs, p.flags};
+        AMediaMuxer_writeSampleData(m_muxer, p.track, p.data.data(), &info);
+    }
+    m_pending.clear();
+}
+
+void MediaCodecBackend::writeSample(int track, uint8_t const* data, int32_t offset, int32_t size, int64_t ptsUs, uint32_t flags) {
+    std::lock_guard l(m_muxMtx);
+    if (m_muxStarted) {
+        AMediaCodecBufferInfo info{offset, size, ptsUs, flags};
+        AMediaMuxer_writeSampleData(m_muxer, track, data, &info);
+        return;
+    }
+    PendingSample p;
+    p.track = track;
+    p.data.assign(data + offset, data + offset + size);
+    p.ptsUs = ptsUs;
+    p.flags = flags;
+    m_pending.push_back(std::move(p));
+}
+
+void MediaCodecBackend::disableAudio() {
+    std::lock_guard l(m_muxMtx);
+    m_audioOn = false;
+    startMuxerIfReady();
+}
+
+bool MediaCodecBackend::openAudio(int sampleRate) {
+    m_audioCodec = AMediaCodec_createEncoderByType("audio/mp4a-latm");
+    if (!m_audioCodec) return false;
+
+    AMediaFormat* f = AMediaFormat_new();
+    AMediaFormat_setString(f, "mime", "audio/mp4a-latm");
+    AMediaFormat_setInt32(f, "sample-rate", sampleRate);
+    AMediaFormat_setInt32(f, "channel-count", AudioCapture::kChannels);
+    AMediaFormat_setInt32(f, "bitrate", kAudioBitrate);
+    AMediaFormat_setInt32(f, "aac-profile", kAacProfileLc);
+    AMediaFormat_setInt32(f, "max-input-size", (int)(kAudioChunk * AudioCapture::kChannels * sizeof(int16_t) * 4));
+
+    media_status_t st = AMediaCodec_configure(m_audioCodec, f, nullptr, nullptr, AMEDIACODEC_CONFIGURE_FLAG_ENCODE);
+    AMediaFormat_delete(f);
+    if (st == AMEDIA_OK && AMediaCodec_start(m_audioCodec) == AMEDIA_OK) return true;
+
+    AMediaCodec_delete(m_audioCodec);
+    m_audioCodec = nullptr;
+    return false;
+}
+
+void MediaCodecBackend::audioLoop() {
+    auto& capture = AudioCapture::get();
+    std::vector<float> pcm(kAudioChunk * AudioCapture::kChannels);
+    int64_t framesIn = 0;
+    bool inputDone = false;
+    bool outputDone = false;
+    bool error = false;
+
+    auto drainOutput = [&] {
+        while (true) {
+            AMediaCodecBufferInfo info;
+            ssize_t o = AMediaCodec_dequeueOutputBuffer(m_audioCodec, &info, 0);
+            if (o >= 0) {
+                bool eos = info.flags & kBufferFlagEndOfStream;
+                if (!(info.flags & kBufferFlagCodecConfig) && info.size > 0 && m_audioTrack >= 0) {
+                    size_t cap = 0;
+                    if (uint8_t* buf = AMediaCodec_getOutputBuffer(m_audioCodec, o, &cap))
+                        writeSample(m_audioTrack, buf, info.offset, info.size, info.presentationTimeUs, info.flags);
+                }
+                AMediaCodec_releaseOutputBuffer(m_audioCodec, o, false);
+                if (eos) {
+                    outputDone = true;
+                    return;
+                }
+            } else if (o == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
+                AMediaFormat* f = AMediaCodec_getOutputFormat(m_audioCodec);
+                bool added = addTrack(f, m_audioTrack);
+                AMediaFormat_delete(f);
+                if (!added) {
+                    error = true;
+                    return;
+                }
+            } else if (o != AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) {
+                if (o != AMEDIACODEC_INFO_TRY_AGAIN_LATER) error = true;
+                return;
+            }
+        }
+    };
+
+    while (!outputDone && !error) {
+        if (m_stopping && nowMs() > m_deadlineMs) {
+            log::warn("Audio encoder did not finish in time");
+            break;
+        }
+
+        bool progressed = false;
+        if (!inputDone) {
+            bool live = capture.active();
+            size_t avail = capture.available();
+            bool ending = !live && avail == 0;
+            if (avail > 0 || ending) {
+                ssize_t ib = AMediaCodec_dequeueInputBuffer(m_audioCodec, 2000);
+                if (ib >= 0) {
+                    int64_t pts = framesIn * 1'000'000 / m_audioRate;
+                    if (ending) {
+                        AMediaCodec_queueInputBuffer(m_audioCodec, ib, 0, 0, pts, kBufferFlagEndOfStream);
+                        inputDone = true;
+                    } else {
+                        size_t cap = 0;
+                        uint8_t* in = AMediaCodec_getInputBuffer(m_audioCodec, ib, &cap);
+                        size_t frameBytes = AudioCapture::kChannels * sizeof(int16_t);
+                        size_t n = in ? capture.read(pcm.data(), std::min(kAudioChunk, cap / frameBytes)) : 0;
+                        auto* out = reinterpret_cast<int16_t*>(in);
+                        for (size_t i = 0; i < n * AudioCapture::kChannels; i++)
+                            out[i] = (int16_t)(std::clamp(pcm[i], -1.f, 1.f) * 32767.f);
+                        AMediaCodec_queueInputBuffer(m_audioCodec, ib, 0, n * frameBytes, pts, 0);
+                        framesIn += n;
+                    }
+                    progressed = true;
+                }
+            }
+        }
+
+        drainOutput();
+        if (!progressed && !outputDone && !error) std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    }
+
+    if (error) log::error("Audio encoder failed, continuing without audio");
+    disableAudio();
+}
+
 void MediaCodecBackend::stop(int64_t) {
     if (!m_codec) return;
     m_deadlineMs = nowMs() + 3000;
     m_stopping = true;
     if (m_signalEos) ((SignalEosFn)m_signalEos)(m_codec);
     if (m_drain.joinable()) m_drain.join();
+    if (m_audioThread.joinable()) m_audioThread.join();
     release();
 }
 
@@ -396,17 +557,26 @@ void MediaCodecBackend::closeGl() {
 }
 
 void MediaCodecBackend::release() {
-    if (m_drain.joinable()) {
+    if (m_drain.joinable() || m_audioThread.joinable()) {
         m_stopping = true;
         m_deadlineMs = nowMs();
-        m_drain.join();
     }
+    if (m_drain.joinable()) m_drain.join();
+    if (m_audioThread.joinable()) m_audioThread.join();
     closeGl();
     if (m_muxer) {
-        if (m_track >= 0) AMediaMuxer_stop(m_muxer);
+        if (m_muxStarted) AMediaMuxer_stop(m_muxer);
         AMediaMuxer_delete(m_muxer);
         m_muxer = nullptr;
     }
+    if (m_audioCodec) {
+        AMediaCodec_stop(m_audioCodec);
+        AMediaCodec_delete(m_audioCodec);
+        m_audioCodec = nullptr;
+    }
+    m_muxStarted = false;
+    m_pending.clear();
+    m_audioTrack = -1;
     if (m_codec) {
         AMediaCodec_stop(m_codec);
         AMediaCodec_delete(m_codec);

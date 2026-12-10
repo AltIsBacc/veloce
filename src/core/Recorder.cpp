@@ -1,4 +1,5 @@
 #include "Recorder.hpp"
+#include "AudioCapture.hpp"
 #include <Geode/Geode.hpp>
 #include <ctime>
 
@@ -28,13 +29,22 @@ void Recorder::start() {
     std::strftime(stamp, sizeof(stamp), "%Y-%m-%d_%H-%M-%S", std::localtime(&t));
     auto outFile = cfg.outDir / fmt::format("rec_{}.mp4", stamp);
 
+    auto& audio = AudioCapture::get();
+    if (cfg.audio) {
+        cfg.audio = audio.start();
+        if (cfg.audio) cfg.audioRate = audio.sampleRate();
+        else log::warn("Audio capture unavailable, recording video only");
+    }
+
     if (!backend->start(cfg, outFile)) {
+        audio.stop();
         Notification::create("Failed to start recording", NotificationIcon::Error)->show();
         return;
     }
 
     m_backend = std::move(backend);
     m_pacer.start(cfg.fps);
+    if (cfg.audio) audio.markSync();
     m_recording = true;
     Notification::create("Recording started", NotificationIcon::Success)->show();
 }
@@ -42,6 +52,7 @@ void Recorder::start() {
 void Recorder::stop() {
     if (!m_recording) return;
     m_recording = false;
+    AudioCapture::get().stop();
     m_backend->stop(m_pacer.nowUs());
     log::info("Recording stopped, dropped {} frames", m_backend->dropped());
     m_backend.reset();

@@ -1,9 +1,13 @@
 #pragma once
 #include "../../core/Backend.hpp"
 #include <atomic>
+#include <cstdint>
+#include <mutex>
 #include <thread>
+#include <vector>
 
 struct AMediaCodec;
+struct AMediaFormat;
 struct AMediaMuxer;
 struct ANativeWindow;
 
@@ -22,13 +26,33 @@ namespace rec {
         bool openGl();
         void closeGl();
         void drainLoop();
+        bool openAudio(int sampleRate);
+        void audioLoop();
+        void disableAudio();
+        bool addTrack(AMediaFormat* format, int& track);
+        void startMuxerIfReady();
+        void writeSample(int track, uint8_t const* data, int32_t offset, int32_t size, int64_t ptsUs, uint32_t flags);
         void release();
+
+        struct PendingSample {
+            int track = -1;
+            std::vector<uint8_t> data;
+            int64_t ptsUs = 0;
+            uint32_t flags = 0;
+        };
 
         AMediaCodec* m_codec = nullptr;
         AMediaMuxer* m_muxer = nullptr;
         ANativeWindow* m_window = nullptr;
         int m_fd = -1;
         int m_track = -1;
+        AMediaCodec* m_audioCodec = nullptr;
+        int m_audioTrack = -1;
+        int m_audioRate = 48000;
+        bool m_audioOn = false;
+        bool m_muxStarted = false;
+        std::mutex m_muxMtx;
+        std::vector<PendingSample> m_pending;
         void* m_signalEos = nullptr;
 
         void* m_dpy = nullptr;
@@ -44,6 +68,7 @@ namespace rec {
         int m_encW = 0, m_encH = 0;
 
         std::thread m_drain;
+        std::thread m_audioThread;
         std::atomic_bool m_stopping = false;
         std::atomic_bool m_failed = false;
         std::atomic<int64_t> m_deadlineMs = 0;

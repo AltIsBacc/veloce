@@ -47,6 +47,7 @@ namespace rec {
         void addLabel(char const* text);
         void addStepper(char const* title, char const* key, std::vector<int64_t> presets);
         void addChoice(char const* title, char const* key, std::vector<std::string> options);
+        void addToggle(char const* title, char const* key);
         void startOrStop();
 
         cocos2d::CCLayerColor* m_dim = nullptr;

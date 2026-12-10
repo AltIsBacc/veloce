@@ -12,7 +12,10 @@
 namespace rec {
     class FFmpegBackend final : public Backend {
     public:
-        ~FFmpegBackend() override { shutdown(); }
+        ~FFmpegBackend() override {
+            m_audioQuit = true;
+            shutdown();
+        }
 
         bool start(Config const& cfg, std::filesystem::path const& outFile) override;
         void submit(int64_t ptsUs) override;
@@ -27,6 +30,7 @@ namespace rec {
         };
 
         void writerLoop();
+        void audioLoop();
         bool writeFrame(std::vector<uint8_t> const& data);
         void shutdown();
 
@@ -34,6 +38,8 @@ namespace rec {
         FFmpegProcess m_ff;
 
         std::thread m_writer;
+        std::thread m_audioWriter;
+        std::atomic_bool m_audioQuit = false;
         std::mutex m_mtx;
         std::condition_variable m_cv;
         std::deque<Item> m_queue;

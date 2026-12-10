@@ -220,6 +220,22 @@ void Overlay::addChoice(char const* title, char const* key, std::vector<std::str
     m_y -= kGap;
 }
 
+void Overlay::addToggle(char const* title, char const* key) {
+    m_y -= kRowH;
+    addLabel(title);
+
+    float w = 2 * kBtnW + kValueW + 2 * kGap;
+    addWidget(CCRect(kPanelW - kInset - kPad - w, m_y, w, kRowH), 0.4f, [key] {
+        auto mod = Mod::get();
+        mod->setSettingValue<bool>(key, !mod->getSettingValue<bool>(key));
+    }, [key](Widget& w) {
+        w.locked = Recorder::get().isRecording();
+        setText(w, Mod::get()->getSettingValue<bool>(key) ? "ON" : "OFF");
+        setColor(w, w.locked ? kLockedColor : kButtonColor);
+    });
+    m_y -= kGap;
+}
+
 void Overlay::startOrStop() {
     auto& r = Recorder::get();
     if (r.isRecording()) {
@@ -249,6 +265,7 @@ void Overlay::buildPanel() {
     addStepper("FPS", "fps", {15, 24, 30, 45, 60, 90, 120, 144, 165, 240});
     addStepper("Bitrate Mb/s", "bitrate-mbps", {1, 2, 4, 6, 8, 10, 12, 16, 20, 25, 30, 40, 50, 60, 80, 100, 150, 200});
     addChoice("Codec", "codec", {"h264", "hevc"});
+    addToggle("Audio", "record-audio");
 #ifdef GEODE_IS_WINDOWS
     addChoice("Encoder", "encoder", {"auto", "nvenc", "amf", "qsv", "software"});
 #endif

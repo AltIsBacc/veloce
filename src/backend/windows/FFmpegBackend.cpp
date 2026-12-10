@@ -1,6 +1,8 @@
 #include "FFmpegBackend.hpp"
 #include "Encoders.hpp"
+#include "../../core/AudioCapture.hpp"
 #include <Geode/Geode.hpp>
+#include <chrono>
 
 using namespace geode::prelude;
 
@@ -18,10 +20,21 @@ bool FFmpegBackend::start(Config const& cfg, std::filesystem::path const& outFil
         "-s", fmt::format("{}x{}", w, h),
         "-framerate", std::to_string(cfg.fps),
         "-i", "-",
-        "-vf", "vflip,format=yuv420p",
-        "-c:v", enc.name,
     };
+
+    std::string audioPipe;
+    if (cfg.audio) audioPipe = m_ff.createAudioPipe();
+    if (!audioPipe.empty()) {
+        args.insert(args.end(), {
+            "-thread_queue_size", "1024",
+            "-f", "f32le", "-ar", std::to_string(cfg.audioRate), "-ac", std::to_string(AudioCapture::kChannels),
+            "-i", audioPipe,
+        });
+    }
+
+    args.insert(args.end(), {"-vf", "vflip,format=yuv420p", "-c:v", enc.name});
     args.insert(args.end(), enc.args.begin(), enc.args.end());
+    if (!audioPipe.empty()) args.insert(args.end(), {"-c:a", "aac", "-b:a", "192k"});
     args.insert(args.end(), {"-movflags", "+faststart", outFile.string()});
 
     if (!m_ff.start(cfg.ffmpeg, args)) {
@@ -39,8 +52,10 @@ bool FFmpegBackend::start(Config const& cfg, std::filesystem::path const& outFil
     m_quit = false;
     m_endSlot = 0;
     m_queue.clear();
+    m_audioQuit = false;
     m_started = true;
     m_writer = std::thread([this] { writerLoop(); });
+    if (!audioPipe.empty()) m_audioWriter = std::thread([this] { audioLoop(); });
     return true;
 }
 
@@ -82,6 +97,12 @@ void FFmpegBackend::shutdown() {
     if (!m_started) return;
     m_started = false;
     if (m_writer.joinable()) m_writer.join();
+    m_ff.closeInput();
+    if (m_audioWriter.joinable()) {
+        for (int i = 0; i < 300 && !m_ff.audioConnected(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        m_ff.unblockAudio();
+        m_audioWriter.join();
+    }
     m_ff.close();
     m_grabber.shutdown();
 }
@@ -91,6 +112,25 @@ bool FFmpegBackend::writeFrame(std::vector<uint8_t> const& data) {
     log::error("ffmpeg pipe closed unexpectedly");
     m_failed = true;
     return false;
+}
+
+void FFmpegBackend::audioLoop() {
+    constexpr size_t kChunk = 1024;
+    auto& capture = AudioCapture::get();
+    if (!m_ff.connectAudio()) return;
+
+    std::vector<float> pcm(kChunk * AudioCapture::kChannels);
+    while (true) {
+        bool live = capture.active();
+        size_t n = capture.read(pcm.data(), kChunk);
+        if (n) {
+            if (!m_ff.writeAudio(reinterpret_cast<uint8_t const*>(pcm.data()), n * AudioCapture::kChannels * sizeof(float))) break;
+            continue;
+        }
+        if (!live || m_audioQuit) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    m_ff.finishAudio(true);
 }
 
 // ffmpeg reads constant-fps rawvideo, so gaps in capture time are filled by holding the previous frame.
