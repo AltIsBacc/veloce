@@ -75,6 +75,8 @@ namespace rec {
         void* m_surf = nullptr;
         void* m_gameCtx = nullptr;
         bool m_hasFence = false;
+        bool m_hasWait = false;
+        unsigned m_vbo = 0;
         unsigned m_program = 0;
         std::array<Slot, kSlots> m_slots;
         size_t m_prod = 0;

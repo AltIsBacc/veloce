@@ -37,6 +37,7 @@ namespace {
     PFNEGLCREATESYNCKHRPROC s_createSync = nullptr;
     PFNEGLDESTROYSYNCKHRPROC s_destroySync = nullptr;
     PFNEGLWAITSYNCKHRPROC s_waitSync = nullptr;
+    PFNEGLCLIENTWAITSYNCKHRPROC s_clientWaitSync = nullptr;
 
     int64_t nowMs() {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -263,13 +264,17 @@ bool MediaCodecBackend::openGl() {
 
     s_presentationTime = (PFNEGLPRESENTATIONTIMEANDROIDPROC)eglGetProcAddress("eglPresentationTimeANDROID");
     std::string ext = eglQueryString(dpy, EGL_EXTENSIONS) ? eglQueryString(dpy, EGL_EXTENSIONS) : "";
-    m_hasFence = ext.find("EGL_KHR_fence_sync") != std::string::npos
-        && ext.find("EGL_KHR_wait_sync") != std::string::npos;
+    m_hasFence = ext.find("EGL_KHR_fence_sync") != std::string::npos;
+    m_hasWait = false;
     if (m_hasFence) {
         s_createSync = (PFNEGLCREATESYNCKHRPROC)eglGetProcAddress("eglCreateSyncKHR");
         s_destroySync = (PFNEGLDESTROYSYNCKHRPROC)eglGetProcAddress("eglDestroySyncKHR");
+        s_clientWaitSync = (PFNEGLCLIENTWAITSYNCKHRPROC)eglGetProcAddress("eglClientWaitSyncKHR");
+        m_hasFence = s_createSync && s_destroySync && s_clientWaitSync;
+    }
+    if (m_hasFence && ext.find("EGL_KHR_wait_sync") != std::string::npos) {
         s_waitSync = (PFNEGLWAITSYNCKHRPROC)eglGetProcAddress("eglWaitSyncKHR");
-        m_hasFence = s_createSync && s_destroySync && s_waitSync;
+        m_hasWait = s_waitSync != nullptr;
     }
 
     auto prevCtx = eglGetCurrentContext();
@@ -285,6 +290,9 @@ bool MediaCodecBackend::openGl() {
     if (good) {
         m_posLoc = glGetAttribLocation(m_program, "p");
         m_texLoc = glGetUniformLocation(m_program, "t");
+        glGenBuffers(1, &m_vbo);
+        glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
+        glBufferData(GL_ARRAY_BUFFER, sizeof(kQuad), kQuad, GL_STATIC_DRAW);
         for (auto& slot : m_slots) {
             glGenTextures(1, &slot.tex);
             glBindTexture(GL_TEXTURE_2D, slot.tex);
@@ -371,7 +379,8 @@ void MediaCodecBackend::renderLoop() {
     glUniform1i(m_texLoc, 0);
     glViewport(0, 0, m_encW, m_encH);
     glEnableVertexAttribArray(m_posLoc);
-    glVertexAttribPointer(m_posLoc, 2, GL_FLOAT, GL_FALSE, 0, kQuad);
+    glBindBuffer(GL_ARRAY_BUFFER, m_vbo);
+    glVertexAttribPointer(m_posLoc, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
 
     size_t next = 0;
     while (true) {
@@ -386,7 +395,8 @@ void MediaCodecBackend::renderLoop() {
             ptsUs = slot.ptsUs;
         }
         if (acquire) {
-            s_waitSync(dpy, acquire, 0);
+            if (m_hasWait) s_waitSync(dpy, acquire, 0);
+            else s_clientWaitSync(dpy, acquire, EGL_SYNC_FLUSH_COMMANDS_BIT_KHR, EGL_FOREVER_KHR);
             s_destroySync(dpy, acquire);
         }
 
@@ -394,7 +404,7 @@ void MediaCodecBackend::renderLoop() {
         glClear(GL_COLOR_BUFFER_BIT);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
-        EGLSyncKHR release = m_hasFence ? s_createSync(dpy, EGL_SYNC_FENCE_KHR, nullptr) : EGL_NO_SYNC_KHR;
+        EGLSyncKHR release = m_hasWait ? s_createSync(dpy, EGL_SYNC_FENCE_KHR, nullptr) : EGL_NO_SYNC_KHR;
         if (release == EGL_NO_SYNC_KHR) glFinish();
 
         if (s_presentationTime) s_presentationTime(dpy, surf, ptsUs * 1000);
@@ -623,11 +633,13 @@ void MediaCodecBackend::closeGl() {
 
     if (m_ctx && m_surf && eglMakeCurrent(dpy, (EGLSurface)m_surf, (EGLSurface)m_surf, (EGLContext)m_ctx)) {
         if (m_program) glDeleteProgram(m_program);
+        if (m_vbo) glDeleteBuffers(1, &m_vbo);
         for (auto& slot : m_slots)
             if (slot.tex) glDeleteTextures(1, &slot.tex);
         eglMakeCurrent(dpy, prevDraw, prevRead, prevCtx);
     }
     m_program = 0;
+    m_vbo = 0;
     for (auto& slot : m_slots) {
         slot.tex = 0;
         if (s_destroySync) {
