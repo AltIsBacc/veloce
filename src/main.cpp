@@ -1,7 +1,6 @@
 #include <Geode/Geode.hpp>
 #include "core/Overlay.hpp"
 #include "core/Recorder.hpp"
-#include <ctime>
 
 using namespace geode::prelude;
 
@@ -45,15 +44,7 @@ namespace {
             return;
         }
 
-        std::string name = pl->m_level->m_levelName;
-        std::erase_if(name, [](char c) { return c < 32 || std::string_view("<>:\"/\\|?*").contains(c); });
-        auto dir = s.dir / fmt::format("{} ({})", name, pl->m_level->m_levelID.value());
-        std::filesystem::create_directories(dir, ec);
-
-        char stamp[32];
-        std::time_t t = std::time(nullptr);
-        std::strftime(stamp, sizeof(stamp), "%Y-%m-%d_%H-%M-%S", std::localtime(&t));
-        std::filesystem::rename(pending, dir / fmt::format("{}_{}-{}.mp4", stamp, s.start, s.end), ec);
+        std::filesystem::rename(pending, rec::levelFile(pl->m_level, s.dir, s.start, s.end), ec);
     }
 
     void begin(PlayLayer* pl) {
