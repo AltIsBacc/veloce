@@ -34,5 +34,6 @@ Recording stops automatically if the EGL context changes (app backgrounded).
 - [ ] Redirect ffmpeg stderr to a log file; surface errors in-game.
 - [ ] Windows: last captured frame is lost to the PBO latency at stop (previous frame is held instead).
 - [ ] Android: make the recording visible in the gallery (media scan).
+- [ ] Auto record pre-roll: keep 3 s of footage before the attempt reset. Needs an encoded packet ring (Android MediaCodec output; Windows needs raw H.264 + remux). A raw frame ring is ~1.5 GB at 1080p60.
 - [ ] Replace logo.png.
 - [ ] Don't bundle ffmpeg unless licensing is checked (GPL/LGPL build matters).

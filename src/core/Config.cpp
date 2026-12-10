@@ -23,4 +23,30 @@ Config loadConfig() {
     return c;
 }
 
+namespace {
+    template <class T>
+    T savedOr(char const* key, T fallback) {
+        auto mod = Mod::get();
+        return mod->hasSavedValue(key) ? mod->getSavedValue<T>(key) : fallback;
+    }
+}
+
+AutoRecord loadAutoRecord() {
+    AutoRecord d;
+    return {
+        .start = savedOr("auto-start", d.start),
+        .saveBest = savedOr("auto-save-best", d.saveBest),
+        .saveComplete = savedOr("auto-save-complete", d.saveComplete),
+        .minPercent = savedOr("auto-save-min-percent", d.minPercent),
+    };
+}
+
+void storeAutoRecord(AutoRecord const& a) {
+    auto mod = Mod::get();
+    mod->setSavedValue<bool>("auto-start", a.start);
+    mod->setSavedValue<bool>("auto-save-best", a.saveBest);
+    mod->setSavedValue<bool>("auto-save-complete", a.saveComplete);
+    mod->setSavedValue<int>("auto-save-min-percent", a.minPercent);
+}
+
 }

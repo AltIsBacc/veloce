@@ -52,20 +52,6 @@
 			"type": "bool",
 			"default": { "win": false, "android": true }
 		},
-		"auto-record": {
-			"name": "Auto record attempts",
-			"description": "Records every attempt and keeps it only on a new best, a completion, or a run covering at least the minimum percent. Saved to <output folder>/<level> (<id>)/.",
-			"type": "bool",
-			"default": false
-		},
-		"auto-record-min-percent": {
-			"name": "Auto record: min run length (%)",
-			"description": "Keep runs that cover at least this much of the level, counted from the start position.",
-			"type": "int",
-			"default": 50,
-			"min": 1,
-			"max": 100
-		},
 		"record-hotkey": {
 			"name": "Toggle hotkey",
 			"type": "keybind",

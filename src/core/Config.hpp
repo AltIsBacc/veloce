@@ -15,4 +15,14 @@ namespace rec {
     };
 
     Config loadConfig();
+
+    struct AutoRecord {
+        bool start = false;
+        bool saveBest = true;
+        bool saveComplete = true;
+        int minPercent = 50;
+    };
+
+    AutoRecord loadAutoRecord();
+    void storeAutoRecord(AutoRecord const& a);
 }

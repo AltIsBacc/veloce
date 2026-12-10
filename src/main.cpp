@@ -1,5 +1,6 @@
 #include <Geode/Geode.hpp>
 #include "core/Overlay.hpp"
+#include "core/Config.hpp"
 #include "core/Recorder.hpp"
 
 using namespace geode::prelude;
@@ -37,8 +38,8 @@ namespace {
 
         auto pending = s.dir / "pending.mp4";
         std::error_code ec;
-        auto minRun = Mod::get()->getSettingValue<int64_t>("auto-record-min-percent");
-        bool keep = s.ended && (s.complete || (s.canBest && s.end > s.best) || s.end - s.start >= minRun);
+        auto cfg = rec::loadAutoRecord();
+        bool keep = s.ended && ((s.complete && cfg.saveComplete) || (s.canBest && s.end > s.best && cfg.saveBest) || (cfg.minPercent > 0 && s.end - s.start >= cfg.minPercent));
         if (!keep) {
             std::filesystem::remove(pending, ec);
             return;
@@ -50,7 +51,7 @@ namespace {
     void begin(PlayLayer* pl) {
         finish(pl);
         auto& r = rec::Recorder::get();
-        if (!Mod::get()->getSettingValue<bool>("auto-record") || r.isRecording()) return;
+        if (!rec::loadAutoRecord().start || r.isRecording()) return;
 
         s = {};
         s.dir = rec::loadConfig().outDir;

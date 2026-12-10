@@ -199,22 +199,39 @@ void Overlay::addLabel(char const* text) {
     m_panel->addChild(label, 1);
 }
 
-void Overlay::addStepper(char const* title, char const* key, std::vector<int64_t> presets) {
+void Overlay::addStepperRow(char const* title, std::function<int64_t()> get, std::function<void(int64_t)> set, std::vector<int64_t> presets, std::function<std::string(int64_t)> format) {
     m_y -= kRowH;
     addLabel(title);
 
-    auto step = [key, presets = std::move(presets)](int dir) {
-        auto mod = Mod::get();
-        mod->setSettingValue<int64_t>(key, stepPreset(presets, mod->getSettingValue<int64_t>(key), dir));
-    };
+    auto step = [get, set, presets = std::move(presets)](int dir) { set(stepPreset(presets, get(), dir)); };
     float x = kPanelW - kInset - kPad - 2 * kBtnW - kValueW - 2 * kGap;
     addWidget(CCRect(x, m_y, kBtnW, kRowH), 0.5f, [step] { step(-1); }, control("-"));
-    addWidget(CCRect(x + kBtnW + kGap, m_y, kValueW, kRowH), 0.4f, nullptr, [key](Widget& w) {
-        setText(w, fmt::format("{}", Mod::get()->getSettingValue<int64_t>(key)));
+    addWidget(CCRect(x + kBtnW + kGap, m_y, kValueW, kRowH), 0.4f, nullptr, [get, format](Widget& w) {
+        setText(w, format(get()));
         setColor(w, kValueColor);
     });
     addWidget(CCRect(x + kBtnW + kValueW + 2 * kGap, m_y, kBtnW, kRowH), 0.5f, [step] { step(1); }, control("+"));
     m_y -= kGap;
+}
+
+void Overlay::addStepper(char const* title, char const* key, std::vector<int64_t> presets) {
+    addStepperRow(title,
+        [key] { return Mod::get()->getSettingValue<int64_t>(key); },
+        [key](int64_t v) { Mod::get()->setSettingValue<int64_t>(key, v); },
+        std::move(presets),
+        [](int64_t v) { return fmt::format("{}", v); });
+}
+
+void Overlay::addAutoStepper(char const* title, int AutoRecord::*field, std::vector<int64_t> presets, std::function<std::string(int64_t)> format) {
+    addStepperRow(title,
+        [field] { return (int64_t)(loadAutoRecord().*field); },
+        [field](int64_t v) {
+            auto cfg = loadAutoRecord();
+            cfg.*field = (int)v;
+            storeAutoRecord(cfg);
+        },
+        std::move(presets),
+        std::move(format));
 }
 
 void Overlay::addChoice(char const* title, char const* key, std::vector<std::string> options) {
@@ -235,20 +252,33 @@ void Overlay::addChoice(char const* title, char const* key, std::vector<std::str
     m_y -= kGap;
 }
 
-void Overlay::addToggle(char const* title, char const* key) {
+void Overlay::addToggleRow(char const* title, std::function<bool()> get, std::function<void(bool)> set) {
     m_y -= kRowH;
     addLabel(title);
 
-    float w = 2 * kBtnW + kValueW + 2 * kGap;
-    addWidget(CCRect(kPanelW - kInset - kPad - w, m_y, w, kRowH), 0.4f, [key] {
-        auto mod = Mod::get();
-        mod->setSettingValue<bool>(key, !mod->getSettingValue<bool>(key));
-    }, [key](Widget& w) {
+    float width = 2 * kBtnW + kValueW + 2 * kGap;
+    addWidget(CCRect(kPanelW - kInset - kPad - width, m_y, width, kRowH), 0.4f, [get, set] { set(!get()); }, [get](Widget& w) {
         w.locked = busy();
-        setText(w, Mod::get()->getSettingValue<bool>(key) ? "ON" : "OFF");
+        setText(w, get() ? "ON" : "OFF");
         setColor(w, w.locked ? kLockedColor : kButtonColor);
     });
     m_y -= kGap;
+}
+
+void Overlay::addToggle(char const* title, char const* key) {
+    addToggleRow(title,
+        [key] { return Mod::get()->getSettingValue<bool>(key); },
+        [key](bool v) { Mod::get()->setSettingValue<bool>(key, v); });
+}
+
+void Overlay::addAutoToggle(char const* title, bool AutoRecord::*field) {
+    addToggleRow(title,
+        [field] { return loadAutoRecord().*field; },
+        [field](bool v) {
+            auto cfg = loadAutoRecord();
+            cfg.*field = v;
+            storeAutoRecord(cfg);
+        });
 }
 
 void Overlay::startOrStop() {
@@ -284,8 +314,12 @@ void Overlay::buildPanel() {
 #ifdef GEODE_IS_WINDOWS
     addChoice("Encoder", "encoder", {"auto", "nvenc", "amf", "qsv", "software"});
 #endif
-    addToggle("Auto record", "auto-record");
-    addStepper("Auto min %", "auto-record-min-percent", {10, 25, 50, 75, 90, 100});
+    addAutoToggle("Auto start", &AutoRecord::start);
+    addAutoToggle("Save new best", &AutoRecord::saveBest);
+    addAutoToggle("Save complete", &AutoRecord::saveComplete);
+    addAutoStepper("Save run %", &AutoRecord::minPercent, {0, 10, 25, 50, 75, 90, 100}, [](int64_t v) {
+        return v == 0 ? std::string("OFF") : fmt::format("{}%", v);
+    });
 
     m_y -= kPad + kStartH;
     addWidget(CCRect(kInset + kPad, m_y, kPanelW - 2 * (kInset + kPad), kStartH), 0.5f, [this] { startOrStop(); }, [](Widget& w) {

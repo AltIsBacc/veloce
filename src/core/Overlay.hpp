@@ -1,5 +1,6 @@
 #pragma once
 #include <Geode/Geode.hpp>
+#include "Config.hpp"
 #include <algorithm>
 #include <cmath>
 #include <functional>
@@ -63,8 +64,12 @@ namespace rec {
         void addWidget(cocos2d::CCRect rect, float scale, std::function<void()> onTap, std::function<void(Widget&)> update);
         void addLabel(char const* text);
         void addStepper(char const* title, char const* key, std::vector<int64_t> presets);
+        void addStepperRow(char const* title, std::function<int64_t()> get, std::function<void(int64_t)> set, std::vector<int64_t> presets, std::function<std::string(int64_t)> format);
+        void addAutoStepper(char const* title, int AutoRecord::*field, std::vector<int64_t> presets, std::function<std::string(int64_t)> format);
         void addChoice(char const* title, char const* key, std::vector<std::string> options);
         void addToggle(char const* title, char const* key);
+        void addToggleRow(char const* title, std::function<bool()> get, std::function<void(bool)> set);
+        void addAutoToggle(char const* title, bool AutoRecord::*field);
         void startOrStop();
 
         cocos2d::CCLayerColor* m_dim = nullptr;
