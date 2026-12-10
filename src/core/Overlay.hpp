@@ -19,12 +19,14 @@ namespace rec {
         enum class Drag { None, Bubble, Panel };
 
         struct Widget {
-            cocos2d::CCLayerColor* bg = nullptr;
+            cocos2d::CCNode* root = nullptr;
+            cocos2d::extension::CCScale9Sprite* bg = nullptr;
             cocos2d::CCLabelBMFont* label = nullptr;
             cocos2d::CCRect rect;
             std::function<void()> onTap;
             std::function<void(Widget&)> update;
             std::string shownText;
+            float scale = 1.f;
             bool locked = false;
         };
 
@@ -35,9 +37,11 @@ namespace rec {
 
         bool init() override;
         void render();
-        void layout();
+        void layout(float dt);
+        void animate(float dt);
         void attach();
         void detach();
+        void buildBubble();
         void buildPanel();
         void addWidget(cocos2d::CCRect rect, float scale, std::function<void()> onTap, std::function<void(Widget&)> update);
         void addLabel(char const* text);
@@ -45,11 +49,21 @@ namespace rec {
         void addChoice(char const* title, char const* key, std::vector<std::string> options);
         void startOrStop();
 
+        cocos2d::CCLayerColor* m_dim = nullptr;
+        cocos2d::CCSize m_winSize;
+
         cocos2d::CCNode* m_bubble = nullptr;
-        cocos2d::CCLayerColor* m_bubbleBg = nullptr;
+        cocos2d::extension::CCScale9Sprite* m_bubbleBorder = nullptr;
+        cocos2d::extension::CCScale9Sprite* m_bubbleBg = nullptr;
         cocos2d::CCLabelBMFont* m_bubbleLabel = nullptr;
-        cocos2d::CCSize m_bubbleSize = {64.f, 24.f};
+        cocos2d::CCSize m_bubbleSize = {72.f, 30.f};
         cocos2d::CCPoint m_bubblePos;
+        cocos2d::CCPoint m_bubbleTarget;
+        float m_bubbleScale = 1.f;
+        float m_bubbleFade = 0.5f;
+        float m_bubbleAlpha = 150.f;
+        float m_idle = 0.f;
+        bool m_bubbleHeld = false;
 
         cocos2d::CCNode* m_panel = nullptr;
         cocos2d::CCSize m_panelSize;
@@ -57,6 +71,7 @@ namespace rec {
         cocos2d::CCRect m_titleRect;
         std::vector<Widget> m_widgets;
         float m_y = 0.f;
+        float m_openAnim = 0.f;
         int m_pressed = -1;
 
         Drag m_drag = Drag::None;

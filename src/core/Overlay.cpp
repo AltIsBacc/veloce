@@ -1,19 +1,23 @@
 #include "Overlay.hpp"
 #include "Recorder.hpp"
 #include <algorithm>
+#include <cmath>
 
 using namespace geode::prelude;
 
 namespace rec {
 
 namespace {
+    using Scale9 = cocos2d::extension::CCScale9Sprite;
+
     bool s_enabled = false;
     Overlay* s_instance = nullptr;
 
     constexpr float kMargin = 8.f;
     constexpr float kDragThreshold = 6.f;
-    constexpr float kPanelW = 240.f;
-    constexpr float kTitleH = 26.f;
+    constexpr float kPanelW = 260.f;
+    constexpr float kTitleH = 28.f;
+    constexpr float kInset = 6.f;
     constexpr float kPad = 8.f;
     constexpr float kStartH = 30.f;
     constexpr float kRowH = 24.f;
@@ -21,13 +25,24 @@ namespace {
     constexpr float kBtnW = 28.f;
     constexpr float kValueW = 56.f;
 
-    constexpr ccColor4B kTitleColor{20, 20, 24, 235};
-    constexpr ccColor4B kPanelColor{0, 0, 0, 170};
+    constexpr float kPressScale = 0.9f;
+    constexpr float kIdleDelay = 1.f;
+    constexpr float kMinFade = 0.5f;
+    constexpr float kFollowSpeed = 28.f;
+    constexpr float kEaseSpeed = 16.f;
+    constexpr float kDimAlpha = 110.f;
+
+    constexpr ccColor4B kBorderColor{90, 90, 105, 255};
+    constexpr ccColor4B kTitleColor{18, 18, 22, 245};
+    constexpr ccColor4B kContentColor{0, 0, 0, 120};
+    constexpr ccColor4B kClearColor{0, 0, 0, 0};
     constexpr ccColor4B kButtonColor{70, 70, 80, 230};
     constexpr ccColor4B kStartColor{30, 150, 70, 235};
     constexpr ccColor4B kStopColor{200, 30, 30, 235};
     constexpr ccColor4B kValueColor{30, 30, 36, 230};
     constexpr ccColor4B kLockedColor{40, 40, 44, 140};
+    constexpr ccColor4B kIdleBubble{0, 0, 0, 150};
+    constexpr ccColor4B kRecBubble{200, 30, 30, 220};
 
     int64_t stepPreset(std::vector<int64_t> const& presets, int64_t cur, int dir) {
         if (dir > 0) {
@@ -44,6 +59,19 @@ namespace {
             std::clamp(p.x, 0.f, std::max(0.f, win.width - size.width)),
             std::clamp(p.y, 0.f, std::max(0.f, win.height - size.height)),
         };
+    }
+
+    Scale9* makeBox(CCSize size, ccColor4B color) {
+        auto box = Scale9::create("square02b_001.png");
+        box->setAnchorPoint({0.f, 0.f});
+        box->setContentSize(size);
+        box->setColor({color.r, color.g, color.b});
+        box->setOpacity(color.a);
+        return box;
+    }
+
+    float ease(float dt, float speed) {
+        return 1.f - std::exp(-dt * speed);
     }
 }
 
@@ -64,28 +92,23 @@ Overlay* Overlay::instance() {
 bool Overlay::init() {
     if (!CCNode::init()) return false;
 
-    m_bubble = CCNode::create();
-    m_bubbleBg = CCLayerColor::create({0, 0, 0, 150}, m_bubbleSize.width, m_bubbleSize.height);
-    m_bubbleLabel = CCLabelBMFont::create("REC", "bigFont.fnt");
-    m_bubbleLabel->setScale(0.4f);
-    m_bubbleLabel->setPosition({m_bubbleSize.width / 2, m_bubbleSize.height / 2});
-    m_bubble->addChild(m_bubbleBg);
-    m_bubble->addChild(m_bubbleLabel);
-    m_bubble->setContentSize(m_bubbleSize);
-    this->addChild(m_bubble);
+    m_winSize = CCDirector::get()->getWinSize();
+    m_dim = CCLayerColor::create({0, 0, 0, 0}, m_winSize.width, m_winSize.height);
+    this->addChild(m_dim, -1);
 
+    buildBubble();
     buildPanel();
 
     auto mod = Mod::get();
     if (mod->hasSavedValue("bubble-x") && mod->hasSavedValue("bubble-y")) {
-        m_bubblePos = {mod->getSavedValue<float>("bubble-x"), mod->getSavedValue<float>("bubble-y")};
+        m_bubbleTarget = CCPoint(mod->getSavedValue<float>("bubble-x"), mod->getSavedValue<float>("bubble-y"));
+        m_bubblePos = m_bubbleTarget;
         m_placed = true;
     }
     if (mod->hasSavedValue("panel-x") && mod->hasSavedValue("panel-y")) {
-        m_panelPos = {mod->getSavedValue<float>("panel-x"), mod->getSavedValue<float>("panel-y")};
+        m_panelPos = CCPoint(mod->getSavedValue<float>("panel-x"), mod->getSavedValue<float>("panel-y"));
     } else {
-        auto win = CCDirector::get()->getWinSize();
-        m_panelPos = {(win.width - m_panelSize.width) / 2, (win.height - m_panelSize.height) / 2};
+        m_panelPos = CCPoint((m_winSize.width - m_panelSize.width) / 2, (m_winSize.height - m_panelSize.height) / 2);
     }
     return true;
 }
@@ -109,18 +132,43 @@ std::function<void(Overlay::Widget&)> Overlay::control(std::string text) {
     };
 }
 
+void Overlay::buildBubble() {
+    m_bubble = CCNode::create();
+    m_bubble->setContentSize(m_bubbleSize);
+    m_bubble->setAnchorPoint({0.5f, 0.5f});
+
+    m_bubbleBorder = makeBox(m_bubbleSize, kBorderColor);
+    m_bubbleBg = makeBox(CCSize(m_bubbleSize.width - 3, m_bubbleSize.height - 3), kIdleBubble);
+    m_bubbleBg->setPosition({1.5f, 1.5f});
+    m_bubbleLabel = CCLabelBMFont::create("REC", "bigFont.fnt");
+    m_bubbleLabel->setScale(0.45f);
+    m_bubbleLabel->setPosition({m_bubbleSize.width / 2, m_bubbleSize.height / 2});
+
+    m_bubble->addChild(m_bubbleBorder);
+    m_bubble->addChild(m_bubbleBg, 1);
+    m_bubble->addChild(m_bubbleLabel, 2);
+    this->addChild(m_bubble);
+}
+
 void Overlay::addWidget(CCRect rect, float scale, std::function<void()> onTap, std::function<void(Widget&)> update) {
     Widget w;
     w.rect = rect;
     w.onTap = std::move(onTap);
     w.update = std::move(update);
-    w.bg = CCLayerColor::create({255, 255, 255, 255}, rect.size.width, rect.size.height);
-    w.bg->setPosition(rect.origin);
+
+    w.root = CCNode::create();
+    w.root->setContentSize(rect.size);
+    w.root->setAnchorPoint({0.5f, 0.5f});
+    w.root->setPosition(rect.origin + CCPoint(rect.size.width / 2, rect.size.height / 2));
+
+    w.bg = makeBox(rect.size, {255, 255, 255, 255});
     w.label = CCLabelBMFont::create("", "bigFont.fnt");
     w.label->setScale(scale);
-    w.label->setPosition(rect.origin + CCPoint{rect.size.width / 2, rect.size.height / 2});
-    m_panel->addChild(w.bg);
-    m_panel->addChild(w.label);
+    w.label->setPosition({rect.size.width / 2, rect.size.height / 2});
+    w.root->addChild(w.bg);
+    w.root->addChild(w.label, 1);
+
+    m_panel->addChild(w.root, 1);
     m_widgets.push_back(std::move(w));
 }
 
@@ -128,8 +176,8 @@ void Overlay::addLabel(char const* text) {
     auto label = CCLabelBMFont::create(text, "bigFont.fnt");
     label->setScale(0.4f);
     label->setAnchorPoint({0.f, 0.5f});
-    label->setPosition({kPad, m_y + kRowH / 2});
-    m_panel->addChild(label);
+    label->setPosition({kInset + kPad, m_y + kRowH / 2});
+    m_panel->addChild(label, 1);
 }
 
 void Overlay::addStepper(char const* title, char const* key, std::vector<int64_t> presets) {
@@ -140,7 +188,7 @@ void Overlay::addStepper(char const* title, char const* key, std::vector<int64_t
         auto mod = Mod::get();
         mod->setSettingValue<int64_t>(key, stepPreset(presets, mod->getSettingValue<int64_t>(key), dir));
     };
-    float x = kPanelW - kPad - 2 * kBtnW - kValueW - 2 * kGap;
+    float x = kPanelW - kInset - kPad - 2 * kBtnW - kValueW - 2 * kGap;
     addWidget(CCRect(x, m_y, kBtnW, kRowH), 0.5f, [step] { step(-1); }, control("-"));
     addWidget(CCRect(x + kBtnW + kGap, m_y, kValueW, kRowH), 0.4f, nullptr, [key](Widget& w) {
         setText(w, fmt::format("{}", Mod::get()->getSettingValue<int64_t>(key)));
@@ -155,7 +203,7 @@ void Overlay::addChoice(char const* title, char const* key, std::vector<std::str
     addLabel(title);
 
     float w = 2 * kBtnW + kValueW + 2 * kGap;
-    addWidget(CCRect(kPanelW - kPad - w, m_y, w, kRowH), 0.4f, [key, options = std::move(options)] {
+    addWidget(CCRect(kPanelW - kInset - kPad - w, m_y, w, kRowH), 0.4f, [key, options = std::move(options)] {
         auto mod = Mod::get();
         auto it = std::ranges::find(options, mod->getSettingValue<std::string>(key));
         size_t next = it == options.end() ? 0 : (size_t)(it - options.begin() + 1) % options.size();
@@ -183,14 +231,14 @@ void Overlay::buildPanel() {
     this->addChild(m_panel);
 
     m_y = -kTitleH;
-    m_titleRect = CCRect(0, m_y, kPanelW, kTitleH);
-    addWidget(m_titleRect, 0.4f, nullptr, [](Widget& w) {
+    m_titleRect = CCRect(0, m_y, kPanelW - kTitleH, kTitleH);
+    addWidget(m_titleRect, 0.45f, nullptr, [](Widget& w) {
         setText(w, "VELOCE");
-        setColor(w, kTitleColor);
+        setColor(w, kClearColor);
     });
-    addWidget(CCRect(kPanelW - kTitleH, m_y, kTitleH, kTitleH), 0.4f, [this] { m_open = false; }, [](Widget& w) {
+    addWidget(CCRect(kPanelW - kTitleH + 2, m_y + 4, kTitleH - 8, kTitleH - 8), 0.4f, [this] { m_open = false; }, [](Widget& w) {
         setText(w, "X");
-        setColor(w, kTitleColor);
+        setColor(w, kButtonColor);
     });
 
     m_y -= kPad;
@@ -202,7 +250,7 @@ void Overlay::buildPanel() {
 #endif
 
     m_y -= kPad + kStartH;
-    addWidget(CCRect(kPad, m_y, kPanelW - 2 * kPad, kStartH), 0.5f, [this] { startOrStop(); }, [](Widget& w) {
+    addWidget(CCRect(kInset + kPad, m_y, kPanelW - 2 * (kInset + kPad), kStartH), 0.5f, [this] { startOrStop(); }, [](Widget& w) {
         auto& r = Recorder::get();
         if (!r.isRecording()) {
             setText(w, "START");
@@ -213,16 +261,26 @@ void Overlay::buildPanel() {
         setText(w, fmt::format("STOP {:02}:{:02}", second / 60, second % 60));
         setColor(w, kStopColor);
     });
-    m_y -= kPad;
+    m_y -= kPad + kInset;
 
-    m_panelSize = {kPanelW, -m_y};
+    m_panelSize = CCSize(kPanelW, -m_y);
     for (auto child : m_panel->getChildrenExt()) {
         child->setPositionY(child->getPositionY() + m_panelSize.height);
     }
     for (auto& w : m_widgets) w.rect.origin.y += m_panelSize.height;
     m_titleRect.origin.y += m_panelSize.height;
 
-    m_panel->addChild(CCLayerColor::create(kPanelColor, m_panelSize.width, m_panelSize.height), -1);
+    auto content = makeBox(CCSize(m_panelSize.width - 2 * kInset, m_panelSize.height - kTitleH - kInset), kContentColor);
+    content->setPosition({kInset, kInset});
+    auto main = makeBox(CCSize(m_panelSize.width - 3, m_panelSize.height - 3), kTitleColor);
+    main->setPosition({1.5f, 1.5f});
+    auto border = makeBox(m_panelSize, kBorderColor);
+
+    m_panel->addChild(content, -1);
+    m_panel->addChild(main, -2);
+    m_panel->addChild(border, -3);
+    m_panel->setContentSize(m_panelSize);
+    m_panel->setAnchorPoint({0.5f, 0.5f});
 }
 
 void Overlay::setEnabled(bool enabled) {
@@ -247,41 +305,84 @@ void Overlay::detach() {
     m_attached = false;
     m_drag = Drag::None;
     m_pressed = -1;
+    m_bubbleHeld = false;
 }
 
-void Overlay::layout() {
+void Overlay::layout(float dt) {
+    auto win = CCDirector::get()->getWinSize();
+    if (win.width != m_winSize.width || win.height != m_winSize.height) {
+        m_winSize = win;
+        m_dim->setContentSize(win);
+    }
     if (!m_placed) {
-        auto win = CCDirector::get()->getWinSize();
-        m_bubblePos = {win.width - m_bubbleSize.width - kMargin, kMargin};
+        m_bubbleTarget = CCPoint(win.width - m_bubbleSize.width - kMargin, kMargin);
+        m_bubblePos = m_bubbleTarget;
         m_placed = true;
     }
-    m_bubblePos = clampToScreen(m_bubblePos, m_bubbleSize);
+    m_bubbleTarget = clampToScreen(m_bubbleTarget, m_bubbleSize);
     m_panelPos = clampToScreen(m_panelPos, m_panelSize);
-    m_bubble->setPosition(m_bubblePos);
-    m_bubble->setVisible(!m_open);
-    m_panel->setPosition(m_panelPos);
-    m_panel->setVisible(m_open);
+
+    m_bubblePos = m_bubblePos + (m_bubbleTarget - m_bubblePos) * ease(dt, kFollowSpeed);
+    if (ccpDistance(m_bubblePos, m_bubbleTarget) < 0.5f) m_bubblePos = m_bubbleTarget;
+    m_bubblePos = clampToScreen(m_bubblePos, m_bubbleSize);
+
+    m_bubble->setPosition(m_bubblePos + CCPoint(m_bubbleSize.width / 2, m_bubbleSize.height / 2));
+    m_panel->setPosition(m_panelPos + CCPoint(m_panelSize.width / 2, m_panelSize.height / 2));
 }
 
-void Overlay::render() {
-    attach();
-    layout();
-
+void Overlay::animate(float dt) {
+    float k = ease(dt, kEaseSpeed);
     auto& r = Recorder::get();
     bool recording = r.isRecording();
+
+    float openTarget = m_open ? 1.f : 0.f;
+    m_openAnim += (openTarget - m_openAnim) * k;
+    if (std::abs(openTarget - m_openAnim) < 0.005f) m_openAnim = openTarget;
+
+    bool showPanel = m_openAnim > 0.f;
+    m_dim->setVisible(showPanel);
+    m_dim->setOpacity((GLubyte)(kDimAlpha * m_openAnim));
+    m_panel->setVisible(showPanel);
+    m_panel->setScale(0.8f + 0.2f * m_openAnim);
+
+    bool showBubble = !m_open && m_openAnim < 0.5f;
+    m_bubble->setVisible(showBubble);
+
+    bool active = m_bubbleHeld || recording;
+    m_idle = active ? 0.f : m_idle + dt;
+    float fadeTarget = m_idle < kIdleDelay ? 1.f : kMinFade;
+    m_bubbleFade += (fadeTarget - m_bubbleFade) * k;
+    m_bubbleScale += ((m_bubbleHeld ? kPressScale : 1.f) - m_bubbleScale) * k;
+    m_bubble->setScale(m_bubbleScale);
+    m_bubbleBorder->setOpacity((GLubyte)(255.f * m_bubbleFade));
+    m_bubbleBg->setOpacity((GLubyte)(m_bubbleAlpha * m_bubbleFade));
+    m_bubbleLabel->setOpacity((GLubyte)(255.f * m_bubbleFade));
+
     int second = recording ? (int)(r.elapsedUs() / 1'000'000) : 0;
     if (recording != m_shownRecording || second != m_shownSecond) {
         m_shownRecording = recording;
         m_shownSecond = second;
+        auto color = recording ? kRecBubble : kIdleBubble;
         m_bubbleLabel->setString(recording ? fmt::format("{:02}:{:02}", second / 60, second % 60).c_str() : "REC");
-        m_bubbleBg->setColor(recording ? ccColor3B{200, 30, 30} : ccColor3B{0, 0, 0});
-        m_bubbleBg->setOpacity(recording ? 220 : 150);
+        m_bubbleBg->setColor({color.r, color.g, color.b});
+        m_bubbleAlpha = color.a;
     }
-    if (m_open) {
-        for (auto& w : m_widgets) {
-            if (w.update) w.update(w);
-        }
+
+    if (!showPanel) return;
+    for (size_t i = 0; i < m_widgets.size(); i++) {
+        auto& w = m_widgets[i];
+        if (w.update) w.update(w);
+        float target = (int)i == m_pressed && !w.locked ? kPressScale : 1.f;
+        w.scale += (target - w.scale) * k;
+        w.root->setScale(w.scale);
     }
+}
+
+void Overlay::render() {
+    attach();
+    float dt = std::min(CCDirector::get()->getActualDeltaTime(), 0.1f);
+    layout(dt);
+    animate(dt);
     this->visit();
 }
 
@@ -295,7 +396,7 @@ bool Overlay::ccTouchBegan(CCTouch* touch, CCEvent*) {
 
     if (m_open) {
         auto local = p - m_panelPos;
-        if (!CCRect(0, 0, m_panelSize.width, m_panelSize.height).containsPoint(local)) return false;
+        if (!CCRect(0, 0, m_panelSize.width, m_panelSize.height).containsPoint(local)) return true;
         for (size_t i = 0; i < m_widgets.size(); i++) {
             if (m_widgets[i].onTap && m_widgets[i].rect.containsPoint(local)) {
                 m_pressed = (int)i;
@@ -312,6 +413,7 @@ bool Overlay::ccTouchBegan(CCTouch* touch, CCEvent*) {
     if (!CCRect(m_bubblePos.x, m_bubblePos.y, m_bubbleSize.width, m_bubbleSize.height).containsPoint(p)) return false;
     m_drag = Drag::Bubble;
     m_grab = p - m_bubblePos;
+    m_bubbleHeld = true;
     return true;
 }
 
@@ -320,13 +422,14 @@ void Overlay::ccTouchMoved(CCTouch* touch, CCEvent*) {
     auto p = touch->getLocation();
     if (!m_dragged && ccpDistance(p, m_touchStart) < kDragThreshold) return;
     m_dragged = true;
-    if (m_drag == Drag::Bubble) m_bubblePos = clampToScreen(p - m_grab, m_bubbleSize);
+    if (m_drag == Drag::Bubble) m_bubbleTarget = clampToScreen(p - m_grab, m_bubbleSize);
     else m_panelPos = clampToScreen(p - m_grab, m_panelSize);
 }
 
 void Overlay::ccTouchEnded(CCTouch* touch, CCEvent*) {
     auto drag = std::exchange(m_drag, Drag::None);
     auto pressed = std::exchange(m_pressed, -1);
+    m_bubbleHeld = false;
 
     if (pressed >= 0) {
         auto& w = m_widgets[pressed];
@@ -337,7 +440,7 @@ void Overlay::ccTouchEnded(CCTouch* touch, CCEvent*) {
 
     auto mod = Mod::get();
     if (m_dragged) {
-        auto& pos = drag == Drag::Bubble ? m_bubblePos : m_panelPos;
+        auto pos = drag == Drag::Bubble ? m_bubbleTarget : m_panelPos;
         auto prefix = drag == Drag::Bubble ? "bubble" : "panel";
         mod->setSavedValue<float>(fmt::format("{}-x", prefix), pos.x);
         mod->setSavedValue<float>(fmt::format("{}-y", prefix), pos.y);
@@ -349,6 +452,7 @@ void Overlay::ccTouchEnded(CCTouch* touch, CCEvent*) {
 void Overlay::ccTouchCancelled(CCTouch*, CCEvent*) {
     m_drag = Drag::None;
     m_pressed = -1;
+    m_bubbleHeld = false;
 }
 
 }
