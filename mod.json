@@ -21,8 +21,7 @@
 		},
 		"output-dir": {
 			"name": "Output folder",
-			"type": "file",
-			"control": { "dialog": "folder" },
+			"type": "folder",
 			"default": "{mod_save_dir}/recordings"
 		},
 		"encoder": {
