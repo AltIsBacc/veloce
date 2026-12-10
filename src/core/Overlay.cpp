@@ -387,8 +387,8 @@ void Overlay::layout(float dt) {
     Spring sx{m_bubblePos.x, m_bubbleVel.x}, sy{m_bubblePos.y, m_bubbleVel.y};
     sx.step(m_bubbleTarget.x, dt, kFollowResponse, kFollowDamping);
     sy.step(m_bubbleTarget.y, dt, kFollowResponse, kFollowDamping);
-    m_bubblePos = clampToScreen({sx.x, sy.x}, m_bubbleSize);
-    m_bubbleVel = {sx.v, sy.v};
+    m_bubblePos = clampToScreen(CCPoint(sx.x, sy.x), m_bubbleSize);
+    m_bubbleVel = CCPoint(sx.v, sy.v);
 
     m_bubble->setPosition(m_bubblePos + CCPoint(m_bubbleSize.width / 2, m_bubbleSize.height / 2));
 }
