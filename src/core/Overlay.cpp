@@ -29,11 +29,21 @@ namespace {
     constexpr float kBtnW = 28.f;
     constexpr float kValueW = 56.f;
 
-    constexpr float kPressScale = 0.9f;
+    constexpr float kPressScale = 0.94f;
     constexpr float kIdleDelay = 1.f;
     constexpr float kMinFade = 0.5f;
-    constexpr float kFollowSpeed = 28.f;
     constexpr float kEaseSpeed = 16.f;
+    constexpr float kFollowResponse = 0.15f;
+    constexpr float kFollowDamping = 0.86f;
+    constexpr float kOpenResponse = 0.45f;
+    constexpr float kOpenDamping = 0.78f;
+    constexpr float kCloseResponse = 0.3f;
+    constexpr float kCloseDamping = 1.f;
+    constexpr float kPressResponse = 0.12f;
+    constexpr float kReleaseResponse = 0.35f;
+    constexpr float kReleaseDamping = 0.7f;
+    constexpr float kOpenFromScale = 0.3f;
+    constexpr float kBubbleReturn = 0.2f;
     constexpr float kDimAlpha = 110.f;
 
     constexpr ccColor4B kBorderColor{90, 90, 105, 255};
@@ -72,6 +82,11 @@ namespace {
         box->setColor({color.r, color.g, color.b});
         box->setOpacity(color.a);
         return box;
+    }
+
+    bool busy() {
+        auto& r = Recorder::get();
+        return r.isRecording() && !r.isSilent();
     }
 
     float ease(float dt, float speed) {
@@ -130,7 +145,7 @@ void Overlay::setColor(Widget& w, ccColor4B color) {
 
 std::function<void(Overlay::Widget&)> Overlay::control(std::string text) {
     return [text = std::move(text)](Widget& w) {
-        w.locked = Recorder::get().isRecording();
+        w.locked = busy();
         setText(w, text);
         setColor(w, w.locked ? kLockedColor : kButtonColor);
     };
@@ -213,7 +228,7 @@ void Overlay::addChoice(char const* title, char const* key, std::vector<std::str
         size_t next = it == options.end() ? 0 : (size_t)(it - options.begin() + 1) % options.size();
         mod->setSettingValue<std::string>(key, options[next]);
     }, [key](Widget& w) {
-        w.locked = Recorder::get().isRecording();
+        w.locked = busy();
         setText(w, Mod::get()->getSettingValue<std::string>(key));
         setColor(w, w.locked ? kLockedColor : kButtonColor);
     });
@@ -229,7 +244,7 @@ void Overlay::addToggle(char const* title, char const* key) {
         auto mod = Mod::get();
         mod->setSettingValue<bool>(key, !mod->getSettingValue<bool>(key));
     }, [key](Widget& w) {
-        w.locked = Recorder::get().isRecording();
+        w.locked = busy();
         setText(w, Mod::get()->getSettingValue<bool>(key) ? "ON" : "OFF");
         setColor(w, w.locked ? kLockedColor : kButtonColor);
     });
@@ -269,6 +284,8 @@ void Overlay::buildPanel() {
 #ifdef GEODE_IS_WINDOWS
     addChoice("Encoder", "encoder", {"auto", "nvenc", "amf", "qsv", "software"});
 #endif
+    addToggle("Auto record", "auto-record");
+    addStepper("Auto min %", "auto-record-min-percent", {10, 25, 50, 75, 90, 100});
 
     m_y -= kPad + kStartH;
     addWidget(CCRect(kInset + kPad, m_y, kPanelW - 2 * (kInset + kPad), kStartH), 0.5f, [this] { startOrStop(); }, [](Widget& w) {
@@ -367,12 +384,13 @@ void Overlay::layout(float dt) {
     m_bubbleTarget = clampToScreen(m_bubbleTarget, m_bubbleSize);
     m_panelPos = clampToScreen(m_panelPos, m_panelSize);
 
-    m_bubblePos = m_bubblePos + (m_bubbleTarget - m_bubblePos) * ease(dt, kFollowSpeed);
-    if (ccpDistance(m_bubblePos, m_bubbleTarget) < 0.5f) m_bubblePos = m_bubbleTarget;
-    m_bubblePos = clampToScreen(m_bubblePos, m_bubbleSize);
+    Spring sx{m_bubblePos.x, m_bubbleVel.x}, sy{m_bubblePos.y, m_bubbleVel.y};
+    sx.step(m_bubbleTarget.x, dt, kFollowResponse, kFollowDamping);
+    sy.step(m_bubbleTarget.y, dt, kFollowResponse, kFollowDamping);
+    m_bubblePos = clampToScreen({sx.x, sy.x}, m_bubbleSize);
+    m_bubbleVel = {sx.v, sy.v};
 
     m_bubble->setPosition(m_bubblePos + CCPoint(m_bubbleSize.width / 2, m_bubbleSize.height / 2));
-    m_panel->setPosition(m_panelPos + CCPoint(m_panelSize.width / 2, m_panelSize.height / 2));
 }
 
 void Overlay::animate(float dt) {
@@ -380,25 +398,27 @@ void Overlay::animate(float dt) {
     auto& r = Recorder::get();
     bool recording = r.isRecording();
 
-    float openTarget = m_open ? 1.f : 0.f;
-    m_openAnim += (openTarget - m_openAnim) * k;
-    if (std::abs(openTarget - m_openAnim) < 0.005f) m_openAnim = openTarget;
+    if (m_open) m_openSpring.step(1.f, dt, kOpenResponse, kOpenDamping);
+    else m_openSpring.step(0.f, dt, kCloseResponse, kCloseDamping);
+    float open = m_openSpring.x;
 
-    bool showPanel = m_openAnim > 0.f;
+    bool showPanel = open > 0.f;
     m_dim->setVisible(showPanel);
-    m_dim->setOpacity((GLubyte)(kDimAlpha * m_openAnim));
+    m_dim->setOpacity((GLubyte)(kDimAlpha * std::clamp(open, 0.f, 1.f)));
     m_panel->setVisible(showPanel);
-    m_panel->setScale(0.8f + 0.2f * m_openAnim);
+    auto from = m_bubblePos + CCPoint(m_bubbleSize.width / 2, m_bubbleSize.height / 2);
+    auto to = m_panelPos + CCPoint(m_panelSize.width / 2, m_panelSize.height / 2);
+    m_panel->setPosition(from + (to - from) * open);
+    m_panel->setScale(kOpenFromScale + (1.f - kOpenFromScale) * open);
 
-    bool showBubble = !m_open && m_openAnim < 0.5f;
-    m_bubble->setVisible(showBubble);
+    m_bubble->setVisible(!m_open && open < kBubbleReturn);
 
     bool active = m_bubbleHeld || recording;
     m_idle = active ? 0.f : m_idle + dt;
     float fadeTarget = m_idle < kIdleDelay ? 1.f : kMinFade;
     m_bubbleFade += (fadeTarget - m_bubbleFade) * k;
-    m_bubbleScale += ((m_bubbleHeld ? kPressScale : 1.f) - m_bubbleScale) * k;
-    m_bubble->setScale(m_bubbleScale);
+    m_bubbleScale.step(m_bubbleHeld ? kPressScale : 1.f, dt, m_bubbleHeld ? kPressResponse : kReleaseResponse, m_bubbleHeld ? 1.f : kReleaseDamping);
+    m_bubble->setScale(m_bubbleScale.x);
     m_bubbleBorder->setOpacity((GLubyte)(255.f * m_bubbleFade));
     m_bubbleBg->setOpacity((GLubyte)(m_bubbleAlpha * m_bubbleFade));
     m_bubbleLabel->setOpacity((GLubyte)(255.f * m_bubbleFade));
@@ -417,9 +437,9 @@ void Overlay::animate(float dt) {
     for (size_t i = 0; i < m_widgets.size(); i++) {
         auto& w = m_widgets[i];
         if (w.update) w.update(w);
-        float target = (int)i == m_pressed && !w.locked ? kPressScale : 1.f;
-        w.scale += (target - w.scale) * k;
-        w.root->setScale(w.scale);
+        bool down = (int)i == m_pressed && !w.locked;
+        w.scale.step(down ? kPressScale : 1.f, dt, down ? kPressResponse : kReleaseResponse, down ? 1.f : kReleaseDamping);
+        w.root->setScale(w.scale.x);
     }
 }
 

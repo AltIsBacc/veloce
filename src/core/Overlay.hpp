@@ -1,5 +1,7 @@
 #pragma once
 #include <Geode/Geode.hpp>
+#include <algorithm>
+#include <cmath>
 #include <functional>
 #include <string>
 #include <vector>
@@ -15,6 +17,21 @@ namespace rec {
     private:
         enum class Drag { None, Bubble, Panel };
 
+        struct Spring {
+            float x = 0.f, v = 0.f;
+            void step(float target, float dt, float response, float damping) {
+                float k = std::pow(6.2831853f / response, 2.f);
+                float c = 12.566371f * damping / response;
+                int n = std::max(1, (int)std::ceil(dt * 240.f));
+                float h = dt / n;
+                for (int i = 0; i < n; i++) {
+                    v += (k * (target - x) - c * v) * h;
+                    x += v * h;
+                }
+                if (std::abs(target - x) < 0.001f && std::abs(v) < 0.01f) x = target, v = 0.f;
+            }
+        };
+
         struct Widget {
             cocos2d::CCNode* root = nullptr;
             cocos2d::extension::CCScale9Sprite* bg = nullptr;
@@ -23,7 +40,7 @@ namespace rec {
             std::function<void()> onTap;
             std::function<void(Widget&)> update;
             std::string shownText;
-            float scale = 1.f;
+            Spring scale{1.f};
             bool locked = false;
         };
 
@@ -60,7 +77,8 @@ namespace rec {
         cocos2d::CCSize m_bubbleSize = {72.f, 30.f};
         cocos2d::CCPoint m_bubblePos;
         cocos2d::CCPoint m_bubbleTarget;
-        float m_bubbleScale = 1.f;
+        Spring m_bubbleScale{1.f};
+        cocos2d::CCPoint m_bubbleVel;
         float m_bubbleFade = 0.5f;
         float m_bubbleAlpha = 150.f;
         float m_idle = 0.f;
@@ -72,7 +90,7 @@ namespace rec {
         cocos2d::CCRect m_titleRect;
         std::vector<Widget> m_widgets;
         float m_y = 0.f;
-        float m_openAnim = 0.f;
+        Spring m_openSpring;
         int m_pressed = -1;
 
         Drag m_drag = Drag::None;

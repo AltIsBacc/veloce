@@ -11,7 +11,7 @@ Recorder& Recorder::get() { static Recorder r; return r; }
 
 void Recorder::toggle() { m_recording ? stop() : start(); }
 
-void Recorder::start() {
+void Recorder::start(std::filesystem::path outFile) {
     if (m_recording) return;
 
     auto cfg = loadConfig();
@@ -24,10 +24,13 @@ void Recorder::start() {
     std::error_code ec;
     std::filesystem::create_directories(cfg.outDir, ec);
 
-    char stamp[32];
-    std::time_t t = std::time(nullptr);
-    std::strftime(stamp, sizeof(stamp), "%Y-%m-%d_%H-%M-%S", std::localtime(&t));
-    auto outFile = cfg.outDir / fmt::format("rec_{}.mp4", stamp);
+    m_silent = !outFile.empty();
+    if (outFile.empty()) {
+        char stamp[32];
+        std::time_t t = std::time(nullptr);
+        std::strftime(stamp, sizeof(stamp), "%Y-%m-%d_%H-%M-%S", std::localtime(&t));
+        outFile = cfg.outDir / fmt::format("rec_{}.mp4", stamp);
+    }
 
     auto& audio = AudioCapture::get();
     if (cfg.audio) {
@@ -46,7 +49,7 @@ void Recorder::start() {
     m_pacer.start(cfg.fps);
     if (cfg.audio) audio.markSync();
     m_recording = true;
-    Notification::create("Recording started", NotificationIcon::Success)->show();
+    if (!m_silent) Notification::create("Recording started", NotificationIcon::Success)->show();
 }
 
 void Recorder::stop() {
@@ -56,7 +59,7 @@ void Recorder::stop() {
     m_backend->stop(m_pacer.nowUs());
     log::info("Recording stopped, dropped {} frames", m_backend->dropped());
     m_backend.reset();
-    Notification::create("Recording saved", NotificationIcon::Success)->show();
+    if (!m_silent) Notification::create("Recording saved", NotificationIcon::Success)->show();
 }
 
 void Recorder::onFrame() {
