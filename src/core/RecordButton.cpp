@@ -49,7 +49,7 @@ void RecordButton::renderFrame() {
 
 void RecordButton::attach() {
     if (m_attached) return;
-    CCDirector::get()->getTouchDispatcher()->addTargetedDelegate(this, -9999, true);
+    CCDirector::get()->getTouchDispatcher()->addTargetedDelegate(this, -9999, false);
     m_attached = true;
 }
 
@@ -88,7 +88,7 @@ bool RecordButton::ccTouchBegan(CCTouch* touch, CCEvent*) {
     auto pos = this->getPosition();
     if (p.x < pos.x || p.x > pos.x + m_size.width || p.y < pos.y || p.y > pos.y + m_size.height) return false;
     Recorder::get().toggle();
-    return true;
+    return false;
 }
 
 }
