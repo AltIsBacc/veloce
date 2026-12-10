@@ -7,7 +7,7 @@ Geode mod: in-process, real-time screen recorder for Windows and Android.
 Build: `geode build` (needs `GEODE_SDK` set). See `docs/PLAN.md` for architecture + TODOs.
 
 ## Layout
-- `src/core` - shared: recorder state machine, wall-clock pacer, settings, on-screen button, `Backend` interface
+- `src/core` - shared: recorder state machine, wall-clock pacer, settings, floating overlay (cocos2d-x), `Backend` interface
 - `src/backend/windows` - ffmpeg backend
 - `src/backend/android` - NDK MediaCodec backend
 - `src/backend/unsupported` - stub for other platforms

@@ -1,5 +1,5 @@
 #include <Geode/Geode.hpp>
-#include "core/RecordButton.hpp"
+#include "core/Overlay.hpp"
 #include "core/Recorder.hpp"
 
 using namespace geode::prelude;
@@ -7,7 +7,7 @@ using namespace geode::prelude;
 namespace {
     void onFrameRendered() {
         rec::Recorder::get().onFrame();
-        rec::RecordButton::renderFrame();
+        rec::Overlay::renderFrame();
     }
 }
 
@@ -34,9 +34,9 @@ class $modify(RecDirector, CCDirector) {
 #endif
 
 $on_mod(Loaded) {
-    rec::RecordButton::setEnabled(Mod::get()->getSettingValue<bool>("show-button"));
+    rec::Overlay::setEnabled(Mod::get()->getSettingValue<bool>("show-button"));
     listenForSettingChanges<bool>("show-button", [](bool enabled) {
-        rec::RecordButton::setEnabled(enabled);
+        rec::Overlay::setEnabled(enabled);
     });
     listenForKeybindSettingPresses("record-hotkey", [](Keybind const&, bool down, bool repeat, double) {
         if (down && !repeat) rec::Recorder::get().toggle();
