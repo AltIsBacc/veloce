@@ -1,6 +1,7 @@
 #include <Geode/Geode.hpp>
 #include "core/Overlay.hpp"
 #include "core/Config.hpp"
+#include "core/MediaScan.hpp"
 #include "core/Recorder.hpp"
 
 using namespace geode::prelude;
@@ -45,7 +46,9 @@ namespace {
             return;
         }
 
-        std::filesystem::rename(pending, rec::levelFile(pl->m_level, s.dir, s.start, s.end), ec);
+        auto dest = rec::levelFile(pl->m_level, s.dir, s.start, s.end);
+        std::filesystem::rename(pending, dest, ec);
+        if (!ec) rec::scanMedia(dest);
     }
 
     void begin(PlayLayer* pl) {

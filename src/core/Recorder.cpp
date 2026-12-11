@@ -1,5 +1,6 @@
 #include "Recorder.hpp"
 #include "AudioCapture.hpp"
+#include "MediaScan.hpp"
 #include <Geode/Geode.hpp>
 #include <ctime>
 
@@ -76,10 +77,14 @@ void Recorder::stop() {
     log::info("Recording stopped, dropped {} frames", m_backend->dropped());
     m_backend.reset();
     if (m_silent) return;
+    auto saved = m_file;
     if (auto pl = PlayLayer::get()) {
         std::error_code ec;
-        std::filesystem::rename(m_file, levelFile(pl->m_level, m_file.parent_path(), m_start, pl->getCurrentPercentInt()), ec);
+        auto dest = levelFile(pl->m_level, m_file.parent_path(), m_start, pl->getCurrentPercentInt());
+        std::filesystem::rename(m_file, dest, ec);
+        if (!ec) saved = dest;
     }
+    scanMedia(saved);
     Notification::create("Recording saved", NotificationIcon::Success)->show();
 }
 
