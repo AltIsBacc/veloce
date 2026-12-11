@@ -43,6 +43,7 @@ void Recorder::start(std::filesystem::path outFile) {
     std::filesystem::create_directories(cfg.outDir, ec);
 
     m_silent = !outFile.empty();
+    if (m_silent) cfg.preRollSec = loadAutoRecord().preRoll;
     if (outFile.empty()) outFile = cfg.outDir / fmt::format("rec_{}.mp4", stamp());
     m_file = outFile;
     auto pl = PlayLayer::get();
@@ -81,6 +82,15 @@ void Recorder::stop() {
         std::filesystem::rename(m_file, levelFile(pl->m_level, m_file.parent_path(), m_start, pl->getCurrentPercentInt()), ec);
     }
     Notification::create("Recording saved", NotificationIcon::Success)->show();
+}
+
+bool Recorder::rotate(std::filesystem::path next) {
+    if (!m_recording || !m_silent) return false;
+    if (!m_backend->rotate(next, m_pacer.nowUs())) return false;
+    m_file = std::move(next);
+    auto pl = PlayLayer::get();
+    m_start = pl ? pl->getCurrentPercentInt() : 0;
+    return true;
 }
 
 void Recorder::onFrame() {

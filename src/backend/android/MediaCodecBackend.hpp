@@ -4,6 +4,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -21,6 +22,7 @@ namespace rec {
         bool start(Config const& cfg, std::filesystem::path const& outFile) override;
         void submit(int64_t ptsUs) override;
         void stop(int64_t endPtsUs) override;
+        bool rotate(std::filesystem::path const& nextFile, int64_t nowPtsUs) override;
         bool ok() const override { return !m_failed; }
         uint64_t dropped() const override { return m_dropped; }
 
@@ -34,9 +36,11 @@ namespace rec {
         bool openAudio(int sampleRate);
         void audioLoop();
         void disableAudio();
-        bool addTrack(AMediaFormat* format, int& track);
+        bool addTrack(AMediaFormat* format, bool video);
+        bool openOutput(std::filesystem::path const& file);
+        void pushRing(bool video, uint8_t const* data, int32_t size, int64_t ptsUs, uint32_t flags);
         void startMuxerIfReady();
-        void writeSample(int track, uint8_t const* data, int32_t offset, int32_t size, int64_t ptsUs, uint32_t flags);
+        void writeSample(bool video, uint8_t const* data, int32_t offset, int32_t size, int64_t ptsUs, uint32_t flags);
         void release();
 
         static constexpr size_t kSlots = 3;
@@ -56,6 +60,13 @@ namespace rec {
             uint32_t flags = 0;
         };
 
+        struct RingSample {
+            bool video = false;
+            std::vector<uint8_t> data;
+            int64_t ptsUs = 0;
+            uint32_t flags = 0;
+        };
+
         AMediaCodec* m_codec = nullptr;
         AMediaMuxer* m_muxer = nullptr;
         ANativeWindow* m_window = nullptr;
@@ -68,6 +79,11 @@ namespace rec {
         bool m_muxStarted = false;
         std::mutex m_muxMtx;
         std::vector<PendingSample> m_pending;
+        std::deque<RingSample> m_ring;
+        AMediaFormat* m_videoFormat = nullptr;
+        AMediaFormat* m_audioFormat = nullptr;
+        int64_t m_ringUs = 0;
+        int64_t m_ptsBase = 0;
         void* m_signalEos = nullptr;
 
         void* m_dpy = nullptr;

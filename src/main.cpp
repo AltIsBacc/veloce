@@ -26,40 +26,64 @@ class $modify(RecTouchDispatcher, CCTouchDispatcher) {
 namespace {
     struct Attempt {
         bool on = false, ended = false, complete = false, canBest = false;
-        int start = 0, end = 0, best = 0;
-        std::filesystem::path dir;
+        int start = 0, end = 0, best = 0, serial = 0;
+        std::filesystem::path dir, file;
     } s;
+
+    void settle(PlayLayer* pl, std::filesystem::path const& file) {
+        std::error_code ec;
+        auto cfg = rec::loadAutoRecord();
+        bool keep = s.ended && ((s.complete && cfg.saveComplete) || (s.canBest && s.end > s.best && cfg.saveBest) || (cfg.minPercent > 0 && s.end - s.start >= cfg.minPercent));
+        if (!keep) {
+            std::filesystem::remove(file, ec);
+            return;
+        }
+
+        std::filesystem::rename(file, rec::levelFile(pl->m_level, s.dir, s.start, s.end), ec);
+    }
 
     void finish(PlayLayer* pl) {
         if (!s.on) return;
         s.on = false;
         auto& r = rec::Recorder::get();
         if (r.isRecording() && r.isSilent()) r.stop();
+        settle(pl, s.file);
+    }
 
-        auto pending = s.dir / "pending.mp4";
-        std::error_code ec;
+    void arm(PlayLayer* pl) {
+        s.ended = s.complete = false;
+        s.end = 0;
+        s.start = pl->getCurrentPercentInt();
+        s.best = pl->m_level->m_normalPercent.value();
+        s.canBest = !pl->m_isPracticeMode && !pl->m_startPosObject;
+        s.on = true;
+    }
+
+    bool roll(PlayLayer* pl) {
+        auto& r = rec::Recorder::get();
+        if (!s.on || !r.isRecording() || !r.isSilent()) return false;
         auto cfg = rec::loadAutoRecord();
-        bool keep = s.ended && ((s.complete && cfg.saveComplete) || (s.canBest && s.end > s.best && cfg.saveBest) || (cfg.minPercent > 0 && s.end - s.start >= cfg.minPercent));
-        if (!keep) {
-            std::filesystem::remove(pending, ec);
-            return;
-        }
+        if (!cfg.start || cfg.preRoll <= 0) return false;
 
-        std::filesystem::rename(pending, rec::levelFile(pl->m_level, s.dir, s.start, s.end), ec);
+        auto next = s.dir / fmt::format("pending-{}.mp4", ++s.serial);
+        if (!r.rotate(next)) return false;
+        settle(pl, s.file);
+        s.file = next;
+        arm(pl);
+        return true;
     }
 
     void begin(PlayLayer* pl) {
+        if (roll(pl)) return;
         finish(pl);
         auto& r = rec::Recorder::get();
         if (!rec::loadAutoRecord().start || r.isRecording()) return;
 
         s = {};
         s.dir = rec::loadConfig().outDir;
-        s.start = pl->getCurrentPercentInt();
-        s.best = pl->m_level->m_normalPercent.value();
-        s.canBest = !pl->m_isPracticeMode && !pl->m_startPosObject;
-        r.start(s.dir / "pending.mp4");
-        s.on = r.isRecording();
+        s.file = s.dir / "pending.mp4";
+        r.start(s.file);
+        if (r.isRecording()) arm(pl);
     }
 }
 

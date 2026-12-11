@@ -23,6 +23,7 @@ namespace rec {
         // A non-empty path records to it without notifications.
         void start(std::filesystem::path out = {});
         void stop();
+        bool rotate(std::filesystem::path next);
 
         // Call once per rendered frame on the GL thread, after the scene is drawn and before it is presented.
         void onFrame();

@@ -15,6 +15,8 @@ namespace rec {
 
         virtual void stop(int64_t endPtsUs) = 0;
 
+        virtual bool rotate(std::filesystem::path const& nextFile, int64_t nowPtsUs) { return false; }
+
         virtual bool ok() const { return true; }
         virtual uint64_t dropped() const { return 0; }
     };

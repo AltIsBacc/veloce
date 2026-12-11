@@ -38,6 +38,7 @@ AutoRecord loadAutoRecord() {
         .saveBest = savedOr("auto-save-best", d.saveBest),
         .saveComplete = savedOr("auto-save-complete", d.saveComplete),
         .minPercent = savedOr("auto-save-min-percent", d.minPercent),
+        .preRoll = savedOr("auto-pre-roll", d.preRoll),
     };
 }
 
@@ -47,6 +48,7 @@ void storeAutoRecord(AutoRecord const& a) {
     mod->setSavedValue<bool>("auto-save-best", a.saveBest);
     mod->setSavedValue<bool>("auto-save-complete", a.saveComplete);
     mod->setSavedValue<int>("auto-save-min-percent", a.minPercent);
+    mod->setSavedValue<int>("auto-pre-roll", a.preRoll);
 }
 
 }

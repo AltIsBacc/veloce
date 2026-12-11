@@ -320,6 +320,11 @@ void Overlay::buildPanel() {
     addAutoStepper("Save run %", &AutoRecord::minPercent, {0, 10, 25, 50, 75, 90, 100}, [](int64_t v) {
         return v == 0 ? std::string("OFF") : fmt::format("{}%", v);
     });
+#ifndef GEODE_IS_WINDOWS
+    addAutoStepper("Pre-roll", &AutoRecord::preRoll, {0, 1, 2, 3, 5, 8, 10}, [](int64_t v) {
+        return v == 0 ? std::string("OFF") : fmt::format("{}s", v);
+    });
+#endif
 
     m_y -= kPad + kStartH;
     addWidget(CCRect(kInset + kPad, m_y, kPanelW - 2 * (kInset + kPad), kStartH), 0.5f, [this] { startOrStop(); }, [](Widget& w) {

@@ -12,6 +12,7 @@ namespace rec {
         int audioRate = 48000;
         std::filesystem::path ffmpeg;
         std::string encoder;
+        int preRollSec = 0;
     };
 
     Config loadConfig();
@@ -21,6 +22,7 @@ namespace rec {
         bool saveBest = true;
         bool saveComplete = true;
         int minPercent = 50;
+        int preRoll = 2;
     };
 
     AutoRecord loadAutoRecord();
