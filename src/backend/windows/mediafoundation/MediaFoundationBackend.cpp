@@ -1,5 +1,5 @@
 #include "MediaFoundationBackend.hpp"
-#include "../../core/AudioCapture.hpp"
+#include "../../../core/AudioCapture.hpp"
 #include <Geode/Geode.hpp>
 #define NOMINMAX
 #include <Windows.h>
