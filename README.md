@@ -1,13 +1,18 @@
 # Veloce
-Geode mod: in-process, real-time screen recorder for Windows and Android.
+An in-process, real-time screen recorder for Windows and Android.
 
+## How does it work?
 - Windows: frames are read back from GL and piped to ffmpeg (NVENC / AMF / QSV, libx264 fallback).
 - Android: the frame is blitted on the GPU into a MediaCodec hardware encoder surface and muxed to mp4. No ffmpeg needed.
 
-Build: `geode build` (needs `GEODE_SDK` set). See `docs/PLAN.md` for architecture + TODOs.
+## Building
+Run:
+```
+geode build
+```
+on the project root (needs `GEODE_SDK` set as well).
 
-## Layout
-- `src/core` - shared: recorder state machine, wall-clock pacer, settings, floating overlay (cocos2d-x), `Backend` interface
-- `src/backend/windows` - ffmpeg backend
-- `src/backend/android` - NDK MediaCodec backend
-- `src/backend/unsupported` - stub for other platforms
+> See `docs/PLAN.md` for architecture + TODOs.
+
+## License
+AAR (All Rights Reserved)
