@@ -1,5 +1,5 @@
 #include "MediaFoundationBackend.hpp"
-#include "SlotReleaser.hpp"
+#include "SlotBuffer.hpp"
 #include "../../../core/AudioCapture.hpp"
 #include <Geode/Geode.hpp>
 #include <Windows.h>
@@ -10,6 +10,7 @@
 #include <mferror.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
+#include <strmif.h>
 #include <GL/gl.h>
 #include <codecapi.h>
 #include <algorithm>
@@ -174,7 +175,6 @@ struct MediaFoundationBackend::State {
     struct Slot {
         ComPtr<ID3D11Texture2D> texture;
         ComPtr<ID3D11Texture2D> encoderTexture;
-        ComPtr<IMFMediaBuffer> encoderBuffer;
         ComPtr<ID3D11VideoProcessorInputView> inputView;
         ComPtr<ID3D11VideoProcessorOutputView> outputView;
         HANDLE interopObject = nullptr;
@@ -212,6 +212,7 @@ struct MediaFoundationBackend::State {
     int height = 0;
     int fps = 60;
     int sampleRate = 48000;
+    UINT32 frameLength = 0;
     int64_t audioFrames = 0;
     UINT frameNumber = 0;
     bool audio = false;
@@ -448,12 +449,7 @@ struct MediaFoundationBackend::State {
         }
         if (FAILED(hr)) return false;
 
-        UINT32 length = 0;
-        hr = MFCreateDXGISurfaceBuffer(
-            __uuidof(ID3D11Texture2D), slot.encoderTexture.Get(), 0, FALSE, &slot.encoderBuffer
-        );
-        if (SUCCEEDED(hr)) hr = MFCalculateImageSize(MFVideoFormat_NV12, width, height, &length);
-        if (SUCCEEDED(hr)) hr = slot.encoderBuffer->SetCurrentLength(length);
+        hr = MFCalculateImageSize(MFVideoFormat_NV12, width, height, &frameLength);
         if (FAILED(hr)) return false;
 
         D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inputDesc{};
@@ -619,6 +615,27 @@ struct MediaFoundationBackend::State {
         return SUCCEEDED(hr) && count > 0;
     }
 
+    void configureLowLatency() {
+        ComPtr<ICodecAPI> codecApi;
+        HRESULT hr = writer->GetServiceForStream(videoStream, GUID_NULL, __uuidof(ICodecAPI), (void**)&codecApi);
+        if (FAILED(hr) || !codecApi) {
+            log::debug("Video encoder does not expose ICodecAPI: {:#x}", (uint32_t)hr);
+            return;
+        }
+
+        VARIANT lowLatency{};
+        lowLatency.vt = VT_BOOL;
+        lowLatency.boolVal = VARIANT_TRUE;
+        hr = codecApi->SetValue(&CODECAPI_AVLowLatencyMode, &lowLatency);
+        if (FAILED(hr)) log::debug("Video encoder rejected low latency mode: {:#x}", (uint32_t)hr);
+
+        VARIANT bFrames{};
+        bFrames.vt = VT_UI4;
+        bFrames.ulVal = 0;
+        hr = codecApi->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &bFrames);
+        if (FAILED(hr)) log::debug("Video encoder rejected B-frame count: {:#x}", (uint32_t)hr);
+    }
+
     bool configureWriter(Config const& cfg) {
         auto outputType = ComPtr<IMFMediaType>();
         auto inputType = ComPtr<IMFMediaType>();
@@ -663,6 +680,7 @@ struct MediaFoundationBackend::State {
             log::warn("Media Foundation rejected D3D11 NV12 video input: {:#x}", (uint32_t)hr);
             return false;
         }
+        configureLowLatency();
 
         if (!audio) return true;
 
@@ -844,7 +862,6 @@ struct MediaFoundationBackend::State {
             slot.texture.Reset();
             slot.inputView.Reset();
             slot.outputView.Reset();
-            slot.encoderBuffer.Reset();
             slot.encoderTexture.Reset();
         }
         processor.Reset();
@@ -958,17 +975,31 @@ void MediaFoundationBackend::submit(int64_t ptsUs) {
         return;
     }
 
-    ComPtr<IMFTrackedSample> tracked;
+    ComPtr<IMFMediaBuffer> surface;
+    ComPtr<IMFMediaBuffer> buffer;
     ComPtr<IMFSample> sample;
-    char const* step = "MFCreateTrackedSample";
-    hr = MFCreateTrackedSample(&tracked);
+    char const* step = "MFCreateDXGISurfaceBuffer";
+    hr = MFCreateDXGISurfaceBuffer(
+        __uuidof(ID3D11Texture2D), slot.encoderTexture.Get(), 0, FALSE, &surface
+    );
     if (SUCCEEDED(hr)) {
-        step = "QueryInterface(IMFSample)";
-        hr = tracked->QueryInterface(__uuidof(IMFSample), (void**)&sample);
+        step = "SetCurrentLength";
+        hr = surface->SetCurrentLength(state.frameLength);
+    }
+    if (SUCCEEDED(hr)) {
+        step = "SlotBuffer";
+        auto pool = state.slotPool;
+        hr = SlotBuffer::create(surface.Get(), [pool, slotIndex, generation] {
+            pool->release(slotIndex, generation);
+        }, &buffer);
+    }
+    if (SUCCEEDED(hr)) {
+        step = "MFCreateSample";
+        hr = MFCreateSample(&sample);
     }
     if (SUCCEEDED(hr)) {
         step = "AddBuffer";
-        hr = sample->AddBuffer(slot.encoderBuffer.Get());
+        hr = sample->AddBuffer(buffer.Get());
     }
     if (SUCCEEDED(hr)) {
         step = "SetSampleTime";
@@ -977,15 +1008,6 @@ void MediaFoundationBackend::submit(int64_t ptsUs) {
     if (SUCCEEDED(hr)) {
         step = "SetSampleDuration";
         hr = sample->SetSampleDuration(10'000'000LL / state.fps);
-    }
-    if (SUCCEEDED(hr)) {
-        step = "SetAllocator";
-        auto pool = state.slotPool;
-        auto* releaser = new SlotReleaser([pool, slotIndex, generation] {
-            pool->release(slotIndex, generation);
-        });
-        hr = tracked->SetAllocator(releaser, nullptr);
-        releaser->Release();
     }
     if (SUCCEEDED(hr)) {
         step = "WriteSample";
