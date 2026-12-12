@@ -2,6 +2,7 @@
 #include "Recorder.hpp"
 #include "Store.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 using namespace geode::prelude;
@@ -20,13 +21,17 @@ namespace {
 
     constexpr float kMargin = 8.f;
     constexpr float kDragThreshold = 6.f;
-    constexpr float kPanelW = 260.f;
     constexpr float kTitleH = 28.f;
     constexpr float kInset = 6.f;
     constexpr float kPad = 8.f;
     constexpr float kStartH = 30.f;
     constexpr float kRowH = 24.f;
     constexpr float kGap = 4.f;
+    constexpr float kContentW = 260.f;
+    constexpr float kSideW = 76.f;
+    constexpr float kPanelW = kSideW + kContentW;
+    constexpr float kTabW = kSideW - kInset - kGap - 8.f;
+    constexpr float kTabH = 26.f;
     constexpr float kBtnW = 28.f;
     constexpr float kValueW = 56.f;
 
@@ -55,6 +60,8 @@ namespace {
     constexpr ccColor4B kStartColor{30, 150, 70, 235};
     constexpr ccColor4B kStopColor{200, 30, 30, 235};
     constexpr ccColor4B kValueColor{30, 30, 36, 230};
+    constexpr ccColor4B kTabActiveColor{55, 105, 200, 240};
+    constexpr std::array<char const*, 2> kTabNames{"Record", "Auto"};
     constexpr ccColor4B kLockedColor{40, 40, 44, 140};
     constexpr ccColor4B kIdleBubble{0, 0, 0, 150};
     constexpr ccColor4B kRecBubble{200, 30, 30, 220};
@@ -176,6 +183,7 @@ void Overlay::addWidget(CCRect rect, float scale, std::function<void()> onTap, s
     w.onTap = std::move(onTap);
     w.update = std::move(update);
 
+    w.tab = m_buildTab;
     w.root = CCNode::create();
     w.root->setContentSize(rect.size);
     w.root->setAnchorPoint({0.5f, 0.5f});
@@ -188,7 +196,7 @@ void Overlay::addWidget(CCRect rect, float scale, std::function<void()> onTap, s
     w.root->addChild(w.bg);
     w.root->addChild(w.label, 1);
 
-    m_panel->addChild(w.root, 1);
+    (m_page ? m_page : m_panel)->addChild(w.root, 1);
     m_widgets.push_back(std::move(w));
 }
 
@@ -196,8 +204,8 @@ void Overlay::addLabel(char const* text) {
     auto label = CCLabelBMFont::create(text, "bigFont.fnt");
     label->setScale(0.4f);
     label->setAnchorPoint({0.f, 0.5f});
-    label->setPosition({kInset + kPad, m_y + kRowH / 2});
-    m_panel->addChild(label, 1);
+    label->setPosition({kSideW + kInset + kPad, m_y + kRowH / 2});
+    (m_page ? m_page : m_panel)->addChild(label, 1);
 }
 
 void Overlay::addStepperRow(char const* title, std::function<int64_t()> get, std::function<void(int64_t)> set, std::vector<int64_t> presets, std::function<std::string(int64_t)> format) {
@@ -314,23 +322,48 @@ void Overlay::buildPanel() {
         setColor(w, kButtonColor);
     });
 
-    m_y -= kPad;
-    addStepper("FPS", "fps", {15, 24, 30, 45, 60, 90, 120, 144, 165, 240});
-    addStepper("Bitrate Mb/s", "bitrate-mbps", {1, 2, 4, 6, 8, 10, 12, 16, 20, 25, 30, 40, 50, 60, 80, 100, 150, 200});
-    addChoice("Codec", "codec", {"h264", "hevc"});
-    addToggle("Audio", "record-audio");
-#ifdef GEODE_IS_WINDOWS
-    addChoice("Encoder", "encoder", {"auto", "nvenc", "amf", "qsv", "software"});
-#endif
-    addAutoToggle("Auto start", &AutoRecord::start);
-    addAutoToggle("Save new best", &AutoRecord::saveBest);
-    addAutoToggle("Save complete", &AutoRecord::saveComplete);
-    addAutoStepper("Save run %", &AutoRecord::minPercent, {0, 10, 25, 50, 75, 90, 100}, [](int64_t v) {
-        return v == 0 ? std::string("OFF") : fmt::format("{}%", v);
-    });
+    float top = m_y - kPad;
+    float bottom = top;
+    auto addPage = [&](std::function<void()> fill) {
+        m_page = CCNode::create();
+        m_panel->addChild(m_page, 1);
+        m_pages.push_back(m_page);
+        m_buildTab = (int)m_pages.size() - 1;
+        m_y = top;
+        fill();
+        bottom = std::min(bottom, m_y);
+    };
 
-    m_y -= kPad + kStartH;
-    addWidget(CCRect(kInset + kPad, m_y, kPanelW - 2 * (kInset + kPad), kStartH), 0.5f, [this] { startOrStop(); }, [](Widget& w) {
+    addPage([this] {
+        addStepper("FPS", "fps", {15, 24, 30, 45, 60, 90, 120, 144, 165, 240});
+        addStepper("Bitrate Mb/s", "bitrate-mbps", {1, 2, 4, 6, 8, 10, 12, 16, 20, 25, 30, 40, 50, 60, 80, 100, 150, 200});
+        addChoice("Codec", "codec", {"h264", "hevc"});
+#ifdef GEODE_IS_WINDOWS
+        addChoice("Encoder", "encoder", {"auto", "nvenc", "amf", "qsv", "software"});
+#endif
+        addToggle("Audio", "record-audio");
+    });
+    addPage([this] {
+        addAutoToggle("Auto start", &AutoRecord::start);
+        addAutoToggle("Save new best", &AutoRecord::saveBest);
+        addAutoToggle("Save complete", &AutoRecord::saveComplete);
+        addAutoStepper("Save run %", &AutoRecord::minPercent, {0, 10, 25, 50, 75, 90, 100}, [](int64_t v) {
+            return v == 0 ? std::string("OFF") : fmt::format("{}%", v);
+        });
+    });
+    m_page = nullptr;
+    m_buildTab = -1;
+
+    for (size_t i = 0; i < kTabNames.size(); i++) {
+        float y = top - (i + 1) * kTabH - i * kGap;
+        addWidget(CCRect(kInset + 4.f, y, kTabW, kTabH), 0.36f, [this, i] { m_tab = (int)i; }, [this, i](Widget& w) {
+            setText(w, kTabNames[i]);
+            setColor(w, m_tab == (int)i ? kTabActiveColor : kValueColor);
+        });
+    }
+
+    m_y = bottom - kPad - kStartH;
+    addWidget(CCRect(kSideW + kInset + kPad, m_y, kContentW - 2 * (kInset + kPad), kStartH), 0.5f, [this] { startOrStop(); }, [](Widget& w) {
         auto& r = Recorder::get();
         if (!r.isRecording()) {
             setText(w, "START");
@@ -350,12 +383,16 @@ void Overlay::buildPanel() {
     for (auto& w : m_widgets) w.rect.origin.y += m_panelSize.height;
     m_titleRect.origin.y += m_panelSize.height;
 
-    auto content = makeBox(CCSize(m_panelSize.width - 2 * kInset, m_panelSize.height - kTitleH - kInset), kContentColor);
-    content->setPosition({kInset, kInset});
+    float bodyH = m_panelSize.height - kTitleH - kInset;
+    auto side = makeBox(CCSize(kSideW - kInset - kGap, bodyH), kContentColor);
+    side->setPosition({kInset, kInset});
+    auto content = makeBox(CCSize(kPanelW - kSideW - kInset, bodyH), kContentColor);
+    content->setPosition({kSideW, kInset});
     auto main = makeBox(CCSize(m_panelSize.width - 3, m_panelSize.height - 3), kTitleColor);
     main->setPosition({1.5f, 1.5f});
     auto border = makeBox(m_panelSize, kBorderColor);
 
+    m_panel->addChild(side, -1);
     m_panel->addChild(content, -1);
     m_panel->addChild(main, -2);
     m_panel->addChild(border, -3);
@@ -476,8 +513,10 @@ void Overlay::animate(float dt) {
     }
 
     if (!showPanel) return;
+    for (size_t i = 0; i < m_pages.size(); i++) m_pages[i]->setVisible((int)i == m_tab);
     for (size_t i = 0; i < m_widgets.size(); i++) {
         auto& w = m_widgets[i];
+        if (w.tab >= 0 && w.tab != m_tab) continue;
         if (w.update) w.update(w);
         bool down = (int)i == m_pressed && !w.locked;
         w.scale.step(down ? kPressScale : 1.f, dt, down ? kPressResponse : kReleaseResponse, down ? 1.f : kReleaseDamping);
@@ -503,6 +542,7 @@ bool Overlay::touchBegan(CCTouch* touch) {
         auto local = p - m_panelPos;
         if (!CCRect(0, 0, m_panelSize.width, m_panelSize.height).containsPoint(local)) return true;
         for (size_t i = 0; i < m_widgets.size(); i++) {
+            if (m_widgets[i].tab >= 0 && m_widgets[i].tab != m_tab) continue;
             if (m_widgets[i].onTap && m_widgets[i].rect.containsPoint(local)) {
                 m_pressed = (int)i;
                 return true;

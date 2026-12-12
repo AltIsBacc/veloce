@@ -42,6 +42,7 @@ namespace rec {
             std::function<void(Widget&)> update;
             std::string shownText;
             Spring scale{1.f};
+            int tab = -1;
             bool locked = false;
         };
 
@@ -90,6 +91,10 @@ namespace rec {
         bool m_bubbleHeld = false;
 
         cocos2d::CCNode* m_panel = nullptr;
+        cocos2d::CCNode* m_page = nullptr;
+        std::vector<cocos2d::CCNode*> m_pages;
+        int m_buildTab = -1;
+        int m_tab = 0;
         cocos2d::CCSize m_panelSize;
         cocos2d::CCPoint m_panelPos;
         cocos2d::CCRect m_titleRect;
