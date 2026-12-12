@@ -26,10 +26,21 @@ class $modify(RecTouchDispatcher, CCTouchDispatcher) {
 
 namespace {
     struct Attempt {
-        bool on = false, ended = false, complete = false, canBest = false;
+        bool on = false, started = false, ended = false, complete = false, canBest = false;
         int start = 0, end = 0, best = 0;
         std::filesystem::path dir;
     } s;
+
+    void endAttempt(int percent, bool complete = false) {
+        if (!s.on || s.ended) return;
+        s.ended = true;
+        s.complete = complete;
+        s.end = percent;
+        if (!s.started) {
+            s.started = true;
+            s.start = percent;
+        }
+    }
 
     void finish(PlayLayer* pl) {
         if (!s.on) return;
@@ -41,6 +52,7 @@ namespace {
         std::error_code ec;
         auto cfg = rec::loadAutoRecord();
         bool keep = s.ended && ((s.complete && cfg.saveComplete) || (s.canBest && s.end > s.best && cfg.saveBest) || (cfg.minPercent > 0 && s.end - s.start >= cfg.minPercent));
+        log::info("Auto record attempt {}%-{}% best {} ended {} complete {} canBest {} keep {}", s.start, s.end, s.best, s.ended, s.complete, s.canBest, keep);
         if (!keep) {
             std::filesystem::remove(pending, ec);
             return;
@@ -58,11 +70,11 @@ namespace {
 
         s = {};
         s.dir = rec::loadConfig().outDir;
-        s.start = pl->getCurrentPercentInt();
         s.best = pl->m_level->m_normalPercent.value();
         s.canBest = !pl->m_isPracticeMode && !pl->m_startPosObject;
         r.start(s.dir / "pending.mp4");
         s.on = r.isRecording();
+        log::info("Auto record attempt armed best {} canBest {} recording {}", s.best, s.canBest, s.on);
     }
 }
 
@@ -73,27 +85,31 @@ class $modify(RecPlayLayer, PlayLayer) {
     }
 
     void resetLevel() {
+        endAttempt(getCurrentPercentInt());
         PlayLayer::resetLevel();
         begin(this);
     }
 
-    void destroyPlayer(PlayerObject* player, GameObject* object) {
-        if (s.on && !s.ended) {
-            s.ended = true;
-            s.end = getCurrentPercentInt();
+    void postUpdate(float dt) {
+        if (s.on && !s.started) {
+            s.started = true;
+            s.start = getCurrentPercentInt();
         }
+        PlayLayer::postUpdate(dt);
+    }
+
+    void destroyPlayer(PlayerObject* player, GameObject* object) {
+        endAttempt(getCurrentPercentInt());
         PlayLayer::destroyPlayer(player, object);
     }
 
     void levelComplete() {
-        if (s.on && !s.ended) {
-            s.ended = s.complete = true;
-            s.end = 100;
-        }
+        endAttempt(100, true);
         PlayLayer::levelComplete();
     }
 
     void onQuit() {
+        endAttempt(getCurrentPercentInt());
         finish(this);
         PlayLayer::onQuit();
     }
