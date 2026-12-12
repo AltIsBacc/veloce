@@ -276,18 +276,6 @@ struct MediaFoundationBackend::State {
     }
 
     bool initializeVideoProcessor() {
-        UINT support = 0;
-        HRESULT hr = videoDevice->CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM, &support);
-        if (FAILED(hr) || !(support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT)) {
-            log::warn("D3D11 video processor cannot consume BGRA textures");
-            return false;
-        }
-        hr = videoDevice->CheckVideoProcessorFormat(DXGI_FORMAT_NV12, &support);
-        if (FAILED(hr) || !(support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT)) {
-            log::warn("D3D11 video processor cannot produce NV12 textures");
-            return false;
-        }
-
         D3D11_VIDEO_PROCESSOR_CONTENT_DESC content{};
         content.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
         content.InputFrameRate = {(UINT)fps, 1};
@@ -297,8 +285,21 @@ struct MediaFoundationBackend::State {
         content.OutputWidth = width;
         content.OutputHeight = height;
         content.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
-        hr = videoDevice->CreateVideoProcessorEnumerator(&content, &processorEnumerator);
+        HRESULT hr = videoDevice->CreateVideoProcessorEnumerator(&content, &processorEnumerator);
         if (FAILED(hr)) return false;
+
+        UINT support = 0;
+        hr = processorEnumerator->CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM, &support);
+        if (FAILED(hr) || !(support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT)) {
+            log::warn("D3D11 video processor cannot consume BGRA textures");
+            return false;
+        }
+        hr = processorEnumerator->CheckVideoProcessorFormat(DXGI_FORMAT_NV12, &support);
+        if (FAILED(hr) || !(support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT)) {
+            log::warn("D3D11 video processor cannot produce NV12 textures");
+            return false;
+        }
+
         hr = videoDevice->CreateVideoProcessor(processorEnumerator.Get(), 0, &processor);
         if (FAILED(hr)) return false;
         D3D11_VIDEO_PROCESSOR_COLOR_SPACE source{};
@@ -901,7 +902,8 @@ void MediaFoundationBackend::submit(int64_t ptsUs) {
     }
 
     ComPtr<IMFMediaBuffer> buffer;
-    ComPtr<IMFTrackedSample> sample;
+    ComPtr<IMFTrackedSample> tracked;
+    ComPtr<IMFSample> sample;
     UINT32 length = 0;
     char const* step = "MFCreateDXGISurfaceBuffer";
     hr = MFCreateDXGISurfaceBuffer(
@@ -917,7 +919,11 @@ void MediaFoundationBackend::submit(int64_t ptsUs) {
     }
     if (SUCCEEDED(hr)) {
         step = "MFCreateTrackedSample";
-        hr = MFCreateTrackedSample(&sample);
+        hr = MFCreateTrackedSample(&tracked);
+    }
+    if (SUCCEEDED(hr)) {
+        step = "QueryInterface(IMFSample)";
+        hr = tracked->QueryInterface(__uuidof(IMFSample), (void**)&sample);
     }
     if (SUCCEEDED(hr)) {
         step = "AddBuffer";
@@ -937,15 +943,13 @@ void MediaFoundationBackend::submit(int64_t ptsUs) {
         auto* releaser = new SlotReleaser([pool, slotIndex, generation] {
             pool->release(slotIndex, generation);
         });
-        hr = sample->SetAllocator(releaser, nullptr);
+        hr = tracked->SetAllocator(releaser, nullptr);
         releaser->Release();
     }
     if (SUCCEEDED(hr)) {
         step = "WriteSample";
         std::lock_guard lock(state.writerMutex);
-        hr = state.writer->WriteSample(
-            state.videoStream, static_cast<IMFSample*>(sample.Get())
-        );
+        hr = state.writer->WriteSample(state.videoStream, sample.Get());
         if (SUCCEEDED(hr) && state.audio) {
             step = "WriteAudio";
             if (!state.writeAudio()) hr = E_FAIL;
