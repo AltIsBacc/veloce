@@ -1,9 +1,14 @@
 # Unreleased
-- Android: finished recordings are registered with the media scanner so they show up in the gallery.
-- Auto record moved from mod settings to the overlay panel. "Auto start" begins recording on level enter. Saving is a separate decision made when an attempt ends: "Save new best", "Save complete", and "Save run %" (OFF disables the run-length criterion). An attempt is kept if any enabled criterion matches.
-- Floating overlay: draggable bubble that opens a panel to configure (fps, bitrate, codec, encoder) and start/stop recording.
-- Floating overlay: press and fade animations on the bubble, modal panel with border and dimmed backdrop.
-- Audio recording: game audio is captured from FMOD and muxed into the video (AAC), toggleable in settings and in the overlay.
+
+## Added
+
+- Audio recording: game audio is captured from FMOD and saved as AAC. It can be turned off in the mod settings or the overlay.
+- Floating overlay: a draggable button that opens a panel for FPS, bitrate, codec and encoder settings, and for starting and stopping recordings.
+- Auto record, configured from the overlay. Attempts can be kept for a new best, a completion or a minimum run percentage.
+- Recordings made in a level are saved to a folder for that level.
+- Windows: GPU recording through Media Foundation, with FFmpeg as a fallback.
+- Android: finished recordings now appear in the gallery.
 
 # v0.1.0
-- Initial scaffold.
+
+- Initial project setup.
