@@ -39,7 +39,7 @@ namespace {
         auto pending = s.file;
         auto cfg = rec::loadAutoRecord();
         bool keep = s.started && ((s.complete && cfg.saveComplete) || (s.canBest && s.end > s.best && cfg.saveBest) || (cfg.minPercent > 0 && s.end - s.start >= cfg.minPercent));
-        log::info("Auto record attempt {}%-{}% best {} complete {} canBest {} keep {}", s.start, s.end, s.best, s.complete, s.canBest, keep);
+        log::info("Auto record attempt {}%-{}% best {} complete {} canBest {} minPercent {} keep {}", s.start, s.end, s.best, s.complete, s.canBest, cfg.minPercent, keep);
         if (!keep) {
             return [pending] {
                 std::error_code ec;
@@ -155,6 +155,7 @@ class $modify(RecDirector, CCDirector) {
 #endif
 
 $on_mod(Loaded) {
+    rec::initConfig();
     rec::Overlay::setEnabled(Mod::get()->getSettingValue<bool>("show-button"));
     listenForSettingChanges<bool>("show-button", [](bool enabled) {
         rec::Overlay::setEnabled(enabled);

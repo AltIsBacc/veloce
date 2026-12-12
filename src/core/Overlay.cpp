@@ -1,5 +1,6 @@
 #include "Overlay.hpp"
 #include "Recorder.hpp"
+#include "Store.hpp"
 #include <algorithm>
 #include <cmath>
 
@@ -118,14 +119,14 @@ bool Overlay::init() {
     buildBubble();
     buildPanel();
 
-    auto mod = Mod::get();
-    if (mod->hasSavedValue("bubble-x") && mod->hasSavedValue("bubble-y")) {
-        m_bubbleTarget = CCPoint(mod->getSavedValue<float>("bubble-x"), mod->getSavedValue<float>("bubble-y"));
+    auto& store = Store::get();
+    if (store.has("bubble-x") && store.has("bubble-y")) {
+        m_bubbleTarget = CCPoint((float)store.getFloat("bubble-x", 0), (float)store.getFloat("bubble-y", 0));
         m_bubblePos = m_bubbleTarget;
         m_placed = true;
     }
-    if (mod->hasSavedValue("panel-x") && mod->hasSavedValue("panel-y")) {
-        m_panelPos = CCPoint(mod->getSavedValue<float>("panel-x"), mod->getSavedValue<float>("panel-y"));
+    if (store.has("panel-x") && store.has("panel-y")) {
+        m_panelPos = CCPoint((float)store.getFloat("panel-x", 0), (float)store.getFloat("panel-y", 0));
     } else {
         m_panelPos = CCPoint((m_winSize.width - m_panelSize.width) / 2, (m_winSize.height - m_panelSize.height) / 2);
     }
@@ -217,7 +218,10 @@ void Overlay::addStepperRow(char const* title, std::function<int64_t()> get, std
 void Overlay::addStepper(char const* title, char const* key, std::vector<int64_t> presets) {
     addStepperRow(title,
         [key] { return Mod::get()->getSettingValue<int64_t>(key); },
-        [key](int64_t v) { Mod::get()->setSettingValue<int64_t>(key, v); },
+        [key](int64_t v) {
+            Mod::get()->setSettingValue<int64_t>(key, v);
+            saveSettings();
+        },
         std::move(presets),
         [](int64_t v) { return fmt::format("{}", v); });
 }
@@ -244,6 +248,7 @@ void Overlay::addChoice(char const* title, char const* key, std::vector<std::str
         auto it = std::ranges::find(options, mod->getSettingValue<std::string>(key));
         size_t next = it == options.end() ? 0 : (size_t)(it - options.begin() + 1) % options.size();
         mod->setSettingValue<std::string>(key, options[next]);
+        saveSettings();
     }, [key](Widget& w) {
         w.locked = busy();
         setText(w, Mod::get()->getSettingValue<std::string>(key));
@@ -268,7 +273,10 @@ void Overlay::addToggleRow(char const* title, std::function<bool()> get, std::fu
 void Overlay::addToggle(char const* title, char const* key) {
     addToggleRow(title,
         [key] { return Mod::get()->getSettingValue<bool>(key); },
-        [key](bool v) { Mod::get()->setSettingValue<bool>(key, v); });
+        [key](bool v) {
+            Mod::get()->setSettingValue<bool>(key, v);
+            saveSettings();
+        });
 }
 
 void Overlay::addAutoToggle(char const* title, bool AutoRecord::*field) {
@@ -535,12 +543,13 @@ void Overlay::touchEnded(CCTouch* touch) {
     }
     if (drag == Drag::None) return;
 
-    auto mod = Mod::get();
     if (m_dragged) {
         auto pos = drag == Drag::Bubble ? m_bubbleTarget : m_panelPos;
         auto prefix = drag == Drag::Bubble ? "bubble" : "panel";
-        mod->setSavedValue<float>(fmt::format("{}-x", prefix), pos.x);
-        mod->setSavedValue<float>(fmt::format("{}-y", prefix), pos.y);
+        auto& store = Store::get();
+        store.setFloat(fmt::format("{}-x", prefix), pos.x, false);
+        store.setFloat(fmt::format("{}-y", prefix), pos.y, false);
+        store.flush();
     } else if (drag == Drag::Bubble) {
         m_open = true;
     }

@@ -14,15 +14,22 @@ namespace rec {
         std::string encoder;
     };
 
+    // Opens the state file and imports values the previous versions kept in Geode's saved data.
+    void initConfig();
+    // Validated snapshot of the mod settings.
     Config loadConfig();
+    // Writes Geode setting changes to disk immediately.
+    void saveSettings();
 
     struct AutoRecord {
         bool start = false;
         bool saveBest = true;
         bool saveComplete = true;
         int minPercent = 50;
+
+        void sanitize();
     };
 
     AutoRecord loadAutoRecord();
-    void storeAutoRecord(AutoRecord const& a);
+    void storeAutoRecord(AutoRecord a);
 }
