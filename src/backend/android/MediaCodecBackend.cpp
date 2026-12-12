@@ -24,6 +24,7 @@ namespace {
     constexpr int kColorFormatSurface = 0x7F000789;
     constexpr int kBitrateModeVbr = 1;
     constexpr int kBufferFlagCodecConfig = 2;
+    constexpr int kBufferFlagKeyFrame = 1;
     constexpr int kBufferFlagEndOfStream = 4;
     constexpr int kAacProfileLc = 2;
     constexpr int kAudioBitrate = 192'000;
@@ -32,6 +33,7 @@ namespace {
 
     using CreateInputSurfaceFn = media_status_t (*)(AMediaCodec*, ANativeWindow**);
     using SignalEosFn = media_status_t (*)(AMediaCodec*);
+    using SetParametersFn = media_status_t (*)(AMediaCodec*, AMediaFormat const*);
 
     PFNEGLPRESENTATIONTIMEANDROIDPROC s_presentationTime = nullptr;
     PFNEGLCREATESYNCKHRPROC s_createSync = nullptr;
@@ -146,14 +148,8 @@ bool MediaCodecBackend::start(Config const& cfg, std::filesystem::path const& ou
         return false;
     }
 
-    m_fd = open(outFile.c_str(), O_CREAT | O_TRUNC | O_RDWR, 0644);
-    if (m_fd < 0) {
-        log::error("Cannot open {}", outFile.string());
-        release();
-        return false;
-    }
-    m_muxer = AMediaMuxer_new(m_fd, AMEDIAMUXER_OUTPUT_FORMAT_MPEG_4);
-    if (!m_muxer || !openGl()) {
+    m_cur = std::make_unique<Segment>();
+    if (!openSegment(*m_cur, outFile) || !openGl()) {
         release();
         return false;
     }
@@ -168,10 +164,10 @@ bool MediaCodecBackend::start(Config const& cfg, std::filesystem::path const& ou
     log::info("MediaCodec encoding {}x{} (source {}x{})", m_encW, m_encH, m_srcW, m_srcH);
     m_stopping = false;
     m_failed = false;
-    m_track = -1;
-    m_audioTrack = -1;
-    m_muxStarted = false;
-    m_pending.clear();
+    m_next.reset();
+    m_old.reset();
+    m_hold.clear();
+    m_closeQuit = false;
     m_prod = 0;
     m_frameNo = 0;
     m_sizeOk = true;
@@ -184,6 +180,7 @@ bool MediaCodecBackend::start(Config const& cfg, std::filesystem::path const& ou
     }
     m_render = std::thread([this] { renderLoop(); });
     m_drain = std::thread([this] { drainLoop(); });
+    m_closer = std::thread([this] { closeLoop(); });
     if (m_audioOn) m_audioThread = std::thread([this] { audioLoop(); });
     return true;
 }
@@ -211,6 +208,7 @@ bool MediaCodecBackend::openCodec(Config const& cfg, int w, int h, bool highProf
 
     auto createSurface = (CreateInputSurfaceFn)dlsym(RTLD_DEFAULT, "AMediaCodec_createInputSurface");
     m_signalEos = dlsym(RTLD_DEFAULT, "AMediaCodec_signalEndOfInputStream");
+    m_setParams = dlsym(RTLD_DEFAULT, "AMediaCodec_setParameters");
 
     bool good = st == AMEDIA_OK && createSurface && m_signalEos
         && createSurface(m_codec, &m_window) == AMEDIA_OK
@@ -442,17 +440,19 @@ void MediaCodecBackend::drainLoop() {
 
         if (i >= 0) {
             bool eos = info.flags & kBufferFlagEndOfStream;
-            if (!(info.flags & kBufferFlagCodecConfig) && info.size > 0 && m_track >= 0) {
+            if (!(info.flags & kBufferFlagCodecConfig) && info.size > 0) {
                 size_t cap = 0;
                 if (uint8_t* buf = AMediaCodec_getOutputBuffer(m_codec, i, &cap))
-                    writeSample(m_track, buf, info.offset, info.size, info.presentationTimeUs, info.flags);
+                    writeSample(false, buf, info.offset, info.size, info.presentationTimeUs, info.flags);
             }
             AMediaCodec_releaseOutputBuffer(m_codec, i, false);
             if (eos) break;
         } else if (i == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
-            AMediaFormat* f = AMediaCodec_getOutputFormat(m_codec);
-            bool added = addTrack(f, m_track);
-            AMediaFormat_delete(f);
+            bool added;
+            {
+                std::lock_guard l(m_muxMtx);
+                added = m_cur && ensureTrackLocked(*m_cur, false);
+            }
             if (!added || m_failed) {
                 log::error("Muxer failed to start");
                 m_failed = true;
@@ -471,47 +471,184 @@ void MediaCodecBackend::drainLoop() {
     }
 }
 
-bool MediaCodecBackend::addTrack(AMediaFormat* format, int& track) {
-    std::lock_guard l(m_muxMtx);
-    track = AMediaMuxer_addTrack(m_muxer, format);
+bool MediaCodecBackend::openSegment(Segment& seg, std::filesystem::path const& file) {
+    seg.fd = open(file.c_str(), O_CREAT | O_TRUNC | O_RDWR, 0644);
+    if (seg.fd < 0) {
+        log::error("Cannot open {}", file.string());
+        return false;
+    }
+    seg.muxer = AMediaMuxer_new(seg.fd, AMEDIAMUXER_OUTPUT_FORMAT_MPEG_4);
+    return seg.muxer != nullptr;
+}
+
+void MediaCodecBackend::closeSegment(Segment& seg) {
+    if (seg.muxer) {
+        if (seg.started) AMediaMuxer_stop(seg.muxer);
+        AMediaMuxer_delete(seg.muxer);
+        seg.muxer = nullptr;
+    }
+    if (seg.fd >= 0) {
+        close(seg.fd);
+        seg.fd = -1;
+    }
+    if (seg.closed) std::exchange(seg.closed, nullptr)();
+}
+
+void MediaCodecBackend::retire(std::unique_ptr<Segment> seg) {
+    {
+        std::lock_guard l(m_closeMtx);
+        m_closeQueue.push_back(std::move(seg));
+    }
+    m_closeCv.notify_one();
+}
+
+void MediaCodecBackend::closeLoop() {
+    while (true) {
+        std::unique_ptr<Segment> seg;
+        {
+            std::unique_lock l(m_closeMtx);
+            m_closeCv.wait(l, [&] { return !m_closeQueue.empty() || m_closeQuit; });
+            if (m_closeQueue.empty()) return;
+            seg = std::move(m_closeQueue.front());
+            m_closeQueue.pop_front();
+        }
+        closeSegment(*seg);
+    }
+}
+
+bool MediaCodecBackend::ensureTrackLocked(Segment& seg, bool audio) {
+    int& track = audio ? seg.audioTrack : seg.videoTrack;
+    if (track >= 0) return true;
+    AMediaFormat* f = AMediaCodec_getOutputFormat(audio ? m_audioCodec : m_codec);
+    if (!f) return false;
+    track = AMediaMuxer_addTrack(seg.muxer, f);
+    AMediaFormat_delete(f);
     if (track < 0) return false;
-    startMuxerIfReady();
+    startIfReadyLocked(seg);
     return true;
 }
 
-void MediaCodecBackend::startMuxerIfReady() {
-    if (m_muxStarted || m_track < 0 || (m_audioOn && m_audioTrack < 0)) return;
-    if (AMediaMuxer_start(m_muxer) != AMEDIA_OK) {
+void MediaCodecBackend::startIfReadyLocked(Segment& seg) {
+    if (seg.started || seg.videoTrack < 0 || (m_audioOn && seg.audioTrack < 0)) return;
+    if (AMediaMuxer_start(seg.muxer) != AMEDIA_OK) {
         m_failed = true;
         return;
     }
-    m_muxStarted = true;
-    for (auto& p : m_pending) {
+    seg.started = true;
+    for (auto& p : seg.pending) {
         AMediaCodecBufferInfo info{0, (int32_t)p.data.size(), p.ptsUs, p.flags};
-        AMediaMuxer_writeSampleData(m_muxer, p.track, p.data.data(), &info);
+        AMediaMuxer_writeSampleData(seg.muxer, p.track, p.data.data(), &info);
     }
-    m_pending.clear();
+    seg.pending.clear();
 }
 
-void MediaCodecBackend::writeSample(int track, uint8_t const* data, int32_t offset, int32_t size, int64_t ptsUs, uint32_t flags) {
-    std::lock_guard l(m_muxMtx);
-    if (m_muxStarted) {
-        AMediaCodecBufferInfo info{offset, size, ptsUs, flags};
-        AMediaMuxer_writeSampleData(m_muxer, track, data, &info);
+void MediaCodecBackend::emitLocked(Segment& seg, bool audio, uint8_t const* data, int32_t size, int64_t ptsUs, uint32_t flags) {
+    int track = audio ? seg.audioTrack : seg.videoTrack;
+    if (track < 0) return;
+    int64_t t = std::max<int64_t>(0, ptsUs - seg.baseUs);
+    if (seg.started) {
+        AMediaCodecBufferInfo info{0, size, t, flags};
+        AMediaMuxer_writeSampleData(seg.muxer, track, data, &info);
         return;
     }
     PendingSample p;
     p.track = track;
-    p.data.assign(data + offset, data + offset + size);
-    p.ptsUs = ptsUs;
+    p.data.assign(data, data + size);
+    p.ptsUs = t;
     p.flags = flags;
-    m_pending.push_back(std::move(p));
+    seg.pending.push_back(std::move(p));
+}
+
+void MediaCodecBackend::routeAudioLocked(uint8_t const* data, int32_t size, int64_t ptsUs, uint32_t flags) {
+    if (m_old) {
+        if (ptsUs < m_switchUs) {
+            emitLocked(*m_old, true, data, size, ptsUs, flags);
+            return;
+        }
+        retire(std::move(m_old));
+    }
+    if (m_cur) emitLocked(*m_cur, true, data, size, ptsUs, flags);
+}
+
+void MediaCodecBackend::flushHoldLocked() {
+    auto held = std::move(m_hold);
+    m_hold.clear();
+    for (auto& p : held) routeAudioLocked(p.data.data(), (int32_t)p.data.size(), p.ptsUs, p.flags);
+}
+
+bool MediaCodecBackend::switchLocked(int64_t ptsUs) {
+    m_next->baseUs = ptsUs;
+    if (!ensureTrackLocked(*m_next, false) || (m_audioOn && !ensureTrackLocked(*m_next, true))) {
+        log::error("Cannot prepare next segment");
+        m_failed = true;
+        return false;
+    }
+    m_switchUs = ptsUs;
+    m_old = std::move(m_cur);
+    m_cur = std::move(m_next);
+    if (!m_audioOn) {
+        flushHoldLocked();
+        if (m_old) retire(std::move(m_old));
+    }
+    return true;
+}
+
+void MediaCodecBackend::writeSample(bool audio, uint8_t const* data, int32_t offset, int32_t size, int64_t ptsUs, uint32_t flags) {
+    std::lock_guard l(m_muxMtx);
+    if (audio) {
+        if (m_next) {
+            PendingSample p;
+            p.data.assign(data + offset, data + offset + size);
+            p.ptsUs = ptsUs;
+            p.flags = flags;
+            m_hold.push_back(std::move(p));
+            return;
+        }
+        flushHoldLocked();
+        routeAudioLocked(data + offset, size, ptsUs, flags);
+        return;
+    }
+    if (m_next && (flags & kBufferFlagKeyFrame) && !switchLocked(ptsUs)) return;
+    if (m_cur) emitLocked(*m_cur, false, data + offset, size, ptsUs, flags);
+}
+
+void MediaCodecBackend::requestSync() {
+    if (!m_setParams) return;
+    AMediaFormat* f = AMediaFormat_new();
+    AMediaFormat_setInt32(f, "request-sync-frame", 0);
+    ((SetParametersFn)m_setParams)(m_codec, f);
+    AMediaFormat_delete(f);
+}
+
+bool MediaCodecBackend::roll(std::filesystem::path const& next, std::function<void()> const& onClosed) {
+    if (!m_codec || m_failed || m_stopping) return false;
+    {
+        std::lock_guard l(m_muxMtx);
+        if (m_next || m_old || !m_cur || !m_cur->started) return false;
+    }
+    auto seg = std::make_unique<Segment>();
+    if (!openSegment(*seg, next)) {
+        closeSegment(*seg);
+        return false;
+    }
+    {
+        std::lock_guard l(m_muxMtx);
+        m_cur->closed = onClosed;
+        m_next = std::move(seg);
+    }
+    requestSync();
+    return true;
 }
 
 void MediaCodecBackend::disableAudio() {
     std::lock_guard l(m_muxMtx);
     m_audioOn = false;
-    startMuxerIfReady();
+    if (!m_next) {
+        flushHoldLocked();
+        if (m_old) retire(std::move(m_old));
+    }
+    if (m_cur) startIfReadyLocked(*m_cur);
+    if (m_next) startIfReadyLocked(*m_next);
 }
 
 bool MediaCodecBackend::openAudio(int sampleRate) {
@@ -548,10 +685,10 @@ void MediaCodecBackend::audioLoop() {
             ssize_t o = AMediaCodec_dequeueOutputBuffer(m_audioCodec, &info, 0);
             if (o >= 0) {
                 bool eos = info.flags & kBufferFlagEndOfStream;
-                if (!(info.flags & kBufferFlagCodecConfig) && info.size > 0 && m_audioTrack >= 0) {
+                if (!(info.flags & kBufferFlagCodecConfig) && info.size > 0) {
                     size_t cap = 0;
                     if (uint8_t* buf = AMediaCodec_getOutputBuffer(m_audioCodec, o, &cap))
-                        writeSample(m_audioTrack, buf, info.offset, info.size, info.presentationTimeUs, info.flags);
+                        writeSample(true, buf, info.offset, info.size, info.presentationTimeUs, info.flags);
                 }
                 AMediaCodec_releaseOutputBuffer(m_audioCodec, o, false);
                 if (eos) {
@@ -559,9 +696,11 @@ void MediaCodecBackend::audioLoop() {
                     return;
                 }
             } else if (o == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
-                AMediaFormat* f = AMediaCodec_getOutputFormat(m_audioCodec);
-                bool added = addTrack(f, m_audioTrack);
-                AMediaFormat_delete(f);
+                bool added;
+                {
+                    std::lock_guard l(m_muxMtx);
+                    added = m_cur && ensureTrackLocked(*m_cur, true);
+                }
                 if (!added) {
                     error = true;
                     return;
@@ -665,19 +804,29 @@ void MediaCodecBackend::release() {
     if (m_drain.joinable()) m_drain.join();
     if (m_audioThread.joinable()) m_audioThread.join();
     closeGl();
-    if (m_muxer) {
-        if (m_muxStarted) AMediaMuxer_stop(m_muxer);
-        AMediaMuxer_delete(m_muxer);
-        m_muxer = nullptr;
+    {
+        std::lock_guard l(m_closeMtx);
+        m_closeQuit = true;
     }
+    m_closeCv.notify_one();
+    if (m_closer.joinable()) m_closer.join();
+    {
+        std::lock_guard l(m_muxMtx);
+        if (m_next) closeSegment(*m_next);
+        m_next.reset();
+        flushHoldLocked();
+        if (m_old) closeSegment(*m_old);
+        m_old.reset();
+        if (m_cur) closeSegment(*m_cur);
+        m_cur.reset();
+    }
+    for (auto& seg : m_closeQueue) closeSegment(*seg);
+    m_closeQueue.clear();
     if (m_audioCodec) {
         AMediaCodec_stop(m_audioCodec);
         AMediaCodec_delete(m_audioCodec);
         m_audioCodec = nullptr;
     }
-    m_muxStarted = false;
-    m_pending.clear();
-    m_audioTrack = -1;
     if (m_codec) {
         AMediaCodec_stop(m_codec);
         AMediaCodec_delete(m_codec);
@@ -687,11 +836,6 @@ void MediaCodecBackend::release() {
         ANativeWindow_release(m_window);
         m_window = nullptr;
     }
-    if (m_fd >= 0) {
-        close(m_fd);
-        m_fd = -1;
-    }
-    m_track = -1;
 }
 
 }

@@ -16,11 +16,17 @@ namespace {
         return true;
     }
 
-    JNIEnv* currentEnv() {
+    JNIEnv* currentEnv(bool& attached) {
+        attached = false;
         auto vm = cocos2d::JniHelper::getJavaVM();
         JNIEnv* env = nullptr;
-        if (!vm || vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) return nullptr;
-        return env;
+        if (!vm) return nullptr;
+        jint status = vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
+        if (status == JNI_EDETACHED && vm->AttachCurrentThread(&env, nullptr) == JNI_OK) {
+            attached = true;
+            return env;
+        }
+        return status == JNI_OK ? env : nullptr;
     }
 
     jclass findClass(JNIEnv* env, char const* name) {
@@ -54,7 +60,8 @@ namespace {
 }
 
 void scanMedia(std::filesystem::path const& file) {
-    JNIEnv* env = currentEnv();
+    bool attached = false;
+    JNIEnv* env = currentEnv(attached);
     if (!env) {
         geode::log::warn("Media scan skipped, no JNI environment");
         return;
@@ -82,6 +89,7 @@ void scanMedia(std::filesystem::path const& file) {
     env->DeleteLocalRef(context);
     env->DeleteLocalRef(scanner);
     env->DeleteLocalRef(stringClass);
+    if (attached) cocos2d::JniHelper::getJavaVM()->DetachCurrentThread();
 }
 
 #else

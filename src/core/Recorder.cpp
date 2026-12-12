@@ -28,10 +28,15 @@ std::filesystem::path levelFile(GJGameLevel* level, std::filesystem::path const&
 
 Recorder& Recorder::get() { static Recorder r; return r; }
 
+Recorder::~Recorder() {
+    if (m_teardown.joinable()) m_teardown.join();
+}
+
 void Recorder::toggle() { m_recording ? stop() : start(); }
 
 void Recorder::start(std::filesystem::path outFile) {
     if (m_recording) return;
+    if (m_teardown.joinable()) m_teardown.join();
 
     auto cfg = loadConfig();
     auto backend = createBackend();
@@ -69,14 +74,36 @@ void Recorder::start(std::filesystem::path outFile) {
     if (!m_silent) Notification::create("Recording started", NotificationIcon::Success)->show();
 }
 
-void Recorder::stop() {
+void Recorder::roll(std::filesystem::path next, std::function<void()> onClosed) {
+    if (!m_recording) return;
+    if (m_silent && m_backend->roll(next, onClosed)) {
+        m_file = next;
+        return;
+    }
+    stop(std::move(onClosed));
+    start(next);
+}
+
+void Recorder::stop(std::function<void()> onClosed) {
     if (!m_recording) return;
     m_recording = false;
     AudioCapture::get().stop();
-    m_backend->stop(m_pacer.nowUs());
+    int64_t end = m_pacer.nowUs();
+    if (m_silent && m_backend->detachable()) {
+        m_teardown = std::thread([backend = std::move(m_backend), end, onClosed = std::move(onClosed)] {
+            backend->stop(end);
+            log::info("Recording stopped, dropped {} frames", backend->dropped());
+            if (onClosed) onClosed();
+        });
+        return;
+    }
+    m_backend->stop(end);
     log::info("Recording stopped, dropped {} frames", m_backend->dropped());
     m_backend.reset();
-    if (m_silent) return;
+    if (m_silent) {
+        if (onClosed) onClosed();
+        return;
+    }
     auto saved = m_file;
     if (auto pl = PlayLayer::get()) {
         std::error_code ec;

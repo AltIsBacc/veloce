@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <functional>
 #include <Geode/Geode.hpp>
 #include "core/Overlay.hpp"
 #include "core/Config.hpp"
@@ -29,40 +30,69 @@ namespace {
     struct Attempt {
         bool on = false, started = false, complete = false, canBest = false;
         int start = 0, end = 0, best = 0;
-        std::filesystem::path dir;
+        std::filesystem::path dir, file;
     } s;
+
+    int s_serial = 0;
+
+    std::function<void()> settle(PlayLayer* pl) {
+        auto pending = s.file;
+        auto cfg = rec::loadAutoRecord();
+        bool keep = s.started && ((s.complete && cfg.saveComplete) || (s.canBest && s.end > s.best && cfg.saveBest) || (cfg.minPercent > 0 && s.end - s.start >= cfg.minPercent));
+        log::info("Auto record attempt {}%-{}% best {} complete {} canBest {} keep {}", s.start, s.end, s.best, s.complete, s.canBest, keep);
+        if (!keep) {
+            return [pending] {
+                std::error_code ec;
+                std::filesystem::remove(pending, ec);
+            };
+        }
+
+        auto dest = rec::levelFile(pl->m_level, s.dir, s.start, s.end);
+        return [pending, dest] {
+            std::error_code ec;
+            std::filesystem::rename(pending, dest, ec);
+            if (!ec) rec::scanMedia(dest);
+        };
+    }
+
+    void arm(PlayLayer* pl) {
+        s = {};
+        s.dir = rec::loadConfig().outDir;
+        s.best = pl->m_level->m_normalPercent.value();
+        s.canBest = !pl->m_isPracticeMode && !pl->m_startPosObject;
+        s.file = s.dir / fmt::format("pending_{}.mp4", ++s_serial);
+    }
 
     void finish(PlayLayer* pl) {
         if (!s.on) return;
         s.on = false;
         auto& r = rec::Recorder::get();
-        if (r.isRecording() && r.isSilent()) r.stop();
-
-        auto pending = s.dir / "pending.mp4";
-        std::error_code ec;
-        auto cfg = rec::loadAutoRecord();
-        bool keep = s.started && ((s.complete && cfg.saveComplete) || (s.canBest && s.end > s.best && cfg.saveBest) || (cfg.minPercent > 0 && s.end - s.start >= cfg.minPercent));
-        log::info("Auto record attempt {}%-{}% best {} complete {} canBest {} keep {}", s.start, s.end, s.best, s.complete, s.canBest, keep);
-        if (!keep) {
-            std::filesystem::remove(pending, ec);
-            return;
-        }
-
-        auto dest = rec::levelFile(pl->m_level, s.dir, s.start, s.end);
-        std::filesystem::rename(pending, dest, ec);
-        if (!ec) rec::scanMedia(dest);
+        auto closed = settle(pl);
+        if (r.isRecording() && r.isSilent()) r.stop(std::move(closed));
+        else closed();
     }
 
     void begin(PlayLayer* pl) {
-        finish(pl);
         auto& r = rec::Recorder::get();
-        if (!rec::loadAutoRecord().start || r.isRecording()) return;
+        if (!rec::loadAutoRecord().start) {
+            finish(pl);
+            return;
+        }
 
-        s = {};
-        s.dir = rec::loadConfig().outDir;
-        s.best = pl->m_level->m_normalPercent.value();
-        s.canBest = !pl->m_isPracticeMode && !pl->m_startPosObject;
-        r.start(s.dir / "pending.mp4");
+        if (s.on && r.isRecording() && r.isSilent()) {
+            auto closed = settle(pl);
+            arm(pl);
+            r.roll(s.file, std::move(closed));
+            s.on = r.isRecording();
+            log::info("Auto record attempt rolled best {} canBest {} recording {}", s.best, s.canBest, s.on);
+            return;
+        }
+
+        finish(pl);
+        if (r.isRecording()) return;
+
+        arm(pl);
+        r.start(s.file);
         s.on = r.isRecording();
         log::info("Auto record attempt armed best {} canBest {} recording {}", s.best, s.canBest, s.on);
     }

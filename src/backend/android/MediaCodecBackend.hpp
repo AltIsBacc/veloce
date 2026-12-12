@@ -4,6 +4,9 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -21,6 +24,8 @@ namespace rec {
         bool start(Config const& cfg, std::filesystem::path const& outFile) override;
         void submit(int64_t ptsUs) override;
         void stop(int64_t endPtsUs) override;
+        bool roll(std::filesystem::path const& next, std::function<void()> const& onClosed) override;
+        bool detachable() const override { return true; }
         bool ok() const override { return !m_failed; }
         uint64_t dropped() const override { return m_dropped; }
 
@@ -34,9 +39,6 @@ namespace rec {
         bool openAudio(int sampleRate);
         void audioLoop();
         void disableAudio();
-        bool addTrack(AMediaFormat* format, int& track);
-        void startMuxerIfReady();
-        void writeSample(int track, uint8_t const* data, int32_t offset, int32_t size, int64_t ptsUs, uint32_t flags);
         void release();
 
         static constexpr size_t kSlots = 3;
@@ -56,19 +58,49 @@ namespace rec {
             uint32_t flags = 0;
         };
 
+        struct Segment {
+            AMediaMuxer* muxer = nullptr;
+            int fd = -1;
+            int videoTrack = -1;
+            int audioTrack = -1;
+            bool started = false;
+            int64_t baseUs = 0;
+            std::vector<PendingSample> pending;
+            std::function<void()> closed;
+        };
+
+        bool openSegment(Segment& seg, std::filesystem::path const& file);
+        void closeSegment(Segment& seg);
+        void closeLoop();
+        void retire(std::unique_ptr<Segment> seg);
+        bool ensureTrackLocked(Segment& seg, bool audio);
+        void startIfReadyLocked(Segment& seg);
+        void emitLocked(Segment& seg, bool audio, uint8_t const* data, int32_t size, int64_t ptsUs, uint32_t flags);
+        void routeAudioLocked(uint8_t const* data, int32_t size, int64_t ptsUs, uint32_t flags);
+        void flushHoldLocked();
+        bool switchLocked(int64_t ptsUs);
+        void writeSample(bool audio, uint8_t const* data, int32_t offset, int32_t size, int64_t ptsUs, uint32_t flags);
+        void requestSync();
+
         AMediaCodec* m_codec = nullptr;
-        AMediaMuxer* m_muxer = nullptr;
         ANativeWindow* m_window = nullptr;
-        int m_fd = -1;
-        int m_track = -1;
         AMediaCodec* m_audioCodec = nullptr;
-        int m_audioTrack = -1;
         int m_audioRate = 48000;
         bool m_audioOn = false;
-        bool m_muxStarted = false;
         std::mutex m_muxMtx;
-        std::vector<PendingSample> m_pending;
+        std::unique_ptr<Segment> m_cur;
+        std::unique_ptr<Segment> m_next;
+        std::unique_ptr<Segment> m_old;
+        std::vector<PendingSample> m_hold;
+        int64_t m_switchUs = 0;
         void* m_signalEos = nullptr;
+        void* m_setParams = nullptr;
+
+        std::thread m_closer;
+        std::mutex m_closeMtx;
+        std::condition_variable m_closeCv;
+        std::deque<std::unique_ptr<Segment>> m_closeQueue;
+        bool m_closeQuit = false;
 
         void* m_dpy = nullptr;
         void* m_ctx = nullptr;
