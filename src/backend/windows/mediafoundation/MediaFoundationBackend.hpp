@@ -7,6 +7,7 @@
 namespace rec {
     class MediaFoundationBackend final : public Backend {
     public:
+        MediaFoundationBackend();
         ~MediaFoundationBackend() override;
 
         bool start(Config const& cfg, std::filesystem::path const& outFile) override;

@@ -1,7 +1,6 @@
 #include "MediaFoundationBackend.hpp"
 #include "../../../core/AudioCapture.hpp"
 #include <Geode/Geode.hpp>
-#define NOMINMAX
 #include <Windows.h>
 #include <d3d11.h>
 #include <dxgi.h>
@@ -9,7 +8,6 @@
 #include <mferror.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
-#include <wrl/client.h>
 #include <GL/gl.h>
 #include <algorithm>
 #include <array>
@@ -17,7 +15,6 @@
 #include <mutex>
 
 using namespace geode::prelude;
-using Microsoft::WRL::ComPtr;
 
 namespace rec {
 
@@ -34,6 +31,30 @@ namespace {
     using LockInteropObjectsFn = BOOL(WINAPI*)(HANDLE, GLint, HANDLE*);
     using UnlockInteropObjectsFn = BOOL(WINAPI*)(HANDLE, GLint, HANDLE*);
     using GetExtensionsStringFn = char const*(WINAPI*)(HDC);
+
+    template <class T>
+    class ComPtr {
+    public:
+        ComPtr() = default;
+        ComPtr(ComPtr const&) = delete;
+        ComPtr& operator=(ComPtr const&) = delete;
+        ~ComPtr() { Reset(); }
+
+        T* Get() const { return m_ptr; }
+        T* operator->() const { return m_ptr; }
+        explicit operator bool() const { return m_ptr != nullptr; }
+        T** operator&() {
+            Reset();
+            return &m_ptr;
+        }
+        void Reset() {
+            if (m_ptr) m_ptr->Release();
+            m_ptr = nullptr;
+        }
+
+    private:
+        T* m_ptr = nullptr;
+    };
 
     template <class T>
     T getWglProc(char const* name) {
@@ -370,6 +391,8 @@ struct MediaFoundationBackend::State {
         }
     }
 };
+
+MediaFoundationBackend::MediaFoundationBackend() = default;
 
 MediaFoundationBackend::~MediaFoundationBackend() {
     release(true);
