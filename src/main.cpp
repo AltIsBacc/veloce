@@ -48,14 +48,16 @@ namespace {
         }
 
         auto dest = rec::levelFile(pl->m_level, s.dir, s.start, s.end);
+        Notification::create("Recording saved", NotificationIcon::Success)->show();
         return [pending, dest] {
             std::error_code ec;
             std::filesystem::rename(pending, dest, ec);
-            if (ec) return;
+            if (ec) {
+                log::error("Cannot save {}: {}", dest.string(), ec.message());
+                return;
+            }
+            log::info("Auto record saved {}", dest.string());
             rec::scanMedia(dest);
-            queueInMainThread([] {
-                Notification::create("Recording saved", NotificationIcon::Success)->show();
-            });
         };
     }
 
