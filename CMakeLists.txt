@@ -32,4 +32,6 @@ setup_geode_mod(${PROJECT_NAME})
 
 if (ANDROID)
     target_link_libraries(${PROJECT_NAME} EGL mediandk android)
+elseif (WIN32)
+    target_link_libraries(${PROJECT_NAME} mfplat mfreadwrite mfuuid d3d11 dxgi opengl32)
 endif()
