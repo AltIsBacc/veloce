@@ -11,9 +11,38 @@ namespace rec {
 
 namespace {
     bool clearException(JNIEnv* env) {
-        if (!env || !env->ExceptionCheck()) return false;
+        if (!env->ExceptionCheck()) return false;
         env->ExceptionClear();
         return true;
+    }
+
+    JNIEnv* currentEnv() {
+        auto vm = cocos2d::JniHelper::getJavaVM();
+        JNIEnv* env = nullptr;
+        if (!vm || vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) return nullptr;
+        return env;
+    }
+
+    jclass findClass(JNIEnv* env, char const* name) {
+        jclass cls = env->FindClass(name);
+        if (clearException(env)) return nullptr;
+        return cls;
+    }
+
+    jmethodID staticMethod(JNIEnv* env, jclass cls, char const* name, char const* signature) {
+        jmethodID id = env->GetStaticMethodID(cls, name, signature);
+        if (clearException(env)) return nullptr;
+        return id;
+    }
+
+    jobject applicationContext(JNIEnv* env) {
+        jclass thread = findClass(env, "android/app/ActivityThread");
+        if (!thread) return nullptr;
+        jmethodID current = staticMethod(env, thread, "currentApplication", "()Landroid/app/Application;");
+        jobject app = current ? env->CallStaticObjectMethod(thread, current) : nullptr;
+        if (clearException(env)) app = nullptr;
+        env->DeleteLocalRef(thread);
+        return app;
     }
 
     jobjectArray stringArray(JNIEnv* env, jclass stringClass, char const* value) {
@@ -25,47 +54,34 @@ namespace {
 }
 
 void scanMedia(std::filesystem::path const& file) {
-    using namespace cocos2d;
-
-    JniMethodInfo ctxMethod{};
-    if (!JniHelper::getStaticMethodInfo(ctxMethod, "org/cocos2dx/lib/Cocos2dxActivity", "getContext", "()Landroid/content/Context;")) {
-        clearException(ctxMethod.env);
-        geode::log::warn("Media scan skipped, no Android context");
-        return;
-    }
-    JNIEnv* env = ctxMethod.env;
-    jobject context = env->CallStaticObjectMethod(ctxMethod.classID, ctxMethod.methodID);
-    env->DeleteLocalRef(ctxMethod.classID);
-    if (clearException(env) || !context) {
-        geode::log::warn("Media scan skipped, no Android context");
+    JNIEnv* env = currentEnv();
+    if (!env) {
+        geode::log::warn("Media scan skipped, no JNI environment");
         return;
     }
 
-    JniMethodInfo scanMethod{};
-    bool found = JniHelper::getStaticMethodInfo(
-        scanMethod,
-        "android/media/MediaScannerConnection",
-        "scanFile",
+    jobject context = applicationContext(env);
+    jclass scanner = findClass(env, "android/media/MediaScannerConnection");
+    jclass stringClass = findClass(env, "java/lang/String");
+    jmethodID scan = scanner ? staticMethod(
+        env, scanner, "scanFile",
         "(Landroid/content/Context;[Ljava/lang/String;[Ljava/lang/String;Landroid/media/MediaScannerConnection$OnScanCompletedListener;)V"
-    );
-    if (!found) {
-        clearException(env);
-        env->DeleteLocalRef(context);
-        geode::log::warn("Media scan skipped, MediaScannerConnection unavailable");
-        return;
+    ) : nullptr;
+
+    if (context && stringClass && scan) {
+        jobjectArray paths = stringArray(env, stringClass, file.string().c_str());
+        jobjectArray mimes = stringArray(env, stringClass, "video/mp4");
+        env->CallStaticVoidMethod(scanner, scan, context, paths, mimes, static_cast<jobject>(nullptr));
+        if (clearException(env)) geode::log::warn("Media scan failed for {}", file.string());
+        env->DeleteLocalRef(paths);
+        env->DeleteLocalRef(mimes);
+    } else {
+        geode::log::warn("Media scan skipped, context {} scanner {}", context != nullptr, scan != nullptr);
     }
 
-    jclass stringClass = env->FindClass("java/lang/String");
-    jobjectArray paths = stringArray(env, stringClass, file.string().c_str());
-    jobjectArray mimes = stringArray(env, stringClass, "video/mp4");
-    env->CallStaticVoidMethod(scanMethod.classID, scanMethod.methodID, context, paths, mimes, nullptr);
-    if (clearException(env)) geode::log::warn("Media scan failed for {}", file.string());
-
-    env->DeleteLocalRef(paths);
-    env->DeleteLocalRef(mimes);
-    env->DeleteLocalRef(stringClass);
-    env->DeleteLocalRef(scanMethod.classID);
     env->DeleteLocalRef(context);
+    env->DeleteLocalRef(scanner);
+    env->DeleteLocalRef(stringClass);
 }
 
 #else
