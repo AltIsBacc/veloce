@@ -1,6 +1,7 @@
 #include "MediaFoundationBackend.hpp"
 #include "SlotBuffer.hpp"
 #include "../../../core/AudioCapture.hpp"
+#include "../../../core/TaskQueue.hpp"
 #include <Geode/Geode.hpp>
 #include <Windows.h>
 #include <d3d10_1.h>
@@ -17,9 +18,11 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <utility>
 
 using namespace geode::prelude;
 
@@ -31,6 +34,7 @@ namespace {
     constexpr size_t kMaxSlots = 32;
     constexpr size_t kSlotBudgetBytes = 256ull * 1024 * 1024;
     constexpr size_t kAudioChunk = 1024;
+    constexpr size_t kMaxClosing = 2;
     constexpr GLenum kGlFramebuffer = 0x8D40;
     constexpr GLenum kGlReadFramebuffer = 0x8CA8;
     constexpr GLenum kGlDrawFramebuffer = 0x8CA9;
@@ -56,6 +60,13 @@ namespace {
     using LockInteropObjectsFn = BOOL(WINAPI*)(HANDLE, GLint, HANDLE*);
     using UnlockInteropObjectsFn = BOOL(WINAPI*)(HANDLE, GLint, HANDLE*);
     using GetExtensionsStringFn = char const*(WINAPI*)(HDC);
+
+    struct ComScope {
+        bool initialized = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+        ~ComScope() {
+            if (initialized) CoUninitialize();
+        }
+    };
 
     template <class T>
     T getWglProc(char const* name);
@@ -173,6 +184,16 @@ struct MediaFoundationBackend::State {
         }
     };
 
+    struct Segment {
+        ComPtr<IMFSinkWriter> writer;
+        DWORD videoStream = 0;
+        DWORD audioStream = 0;
+        int64_t baseUs = 0;
+        int64_t audioFrames = 0;
+        std::filesystem::path file;
+        std::function<void()> closed;
+    };
+
     struct Slot {
         ComPtr<ID3D11Texture2D> texture;
         ComPtr<ID3D11Texture2D> encoderTexture;
@@ -189,7 +210,13 @@ struct MediaFoundationBackend::State {
     ComPtr<ID3D11VideoProcessorEnumerator> processorEnumerator;
     ComPtr<ID3D11VideoProcessor> processor;
     ComPtr<IMFDXGIDeviceManager> deviceManager;
-    ComPtr<IMFSinkWriter> writer;
+    std::unique_ptr<Segment> current;
+    std::unique_ptr<Segment> upcoming;
+    std::mutex upcomingMutex;
+    std::atomic_bool upcomingReady = false;
+    std::atomic_bool upcomingFailed = false;
+    bool rolling = false;
+    Config config;
     GLFunctions gl;
     std::shared_ptr<SlotPool> slotPool = std::make_shared<SlotPool>();
     HANDLE interopDevice = nullptr;
@@ -208,19 +235,15 @@ struct MediaFoundationBackend::State {
     unsigned timedFrames = 0;
     int64_t frequency = 1;
     UINT32 resetToken = 0;
-    DWORD videoStream = 0;
-    DWORD audioStream = 0;
     int width = 0;
     int height = 0;
     int fps = 60;
     int sampleRate = 48000;
     UINT32 frameLength = 0;
-    int64_t audioFrames = 0;
     UINT frameNumber = 0;
     bool audio = false;
     bool resolveMultisample = false;
     bool mfStarted = false;
-    bool writing = false;
     bool comInitialized = false;
     bool sizeMismatchLogged = false;
     bool glErrorLogged = false;
@@ -230,6 +253,8 @@ struct MediaFoundationBackend::State {
     GLuint resolveTexture = 0;
     LUID adapterLuid{};
     std::mutex writerMutex;
+    TaskQueue preparer;
+    TaskQueue closer;
 
     static int64_t ticks() {
         LARGE_INTEGER value;
@@ -640,9 +665,9 @@ struct MediaFoundationBackend::State {
         return SUCCEEDED(hr) && count > 0;
     }
 
-    void configureLowLatency() {
+    void configureLowLatency(Segment& seg) {
         ComPtr<ICodecAPI> codecApi;
-        HRESULT hr = writer->GetServiceForStream(videoStream, GUID_NULL, __uuidof(ICodecAPI), (void**)&codecApi);
+        HRESULT hr = seg.writer->GetServiceForStream(seg.videoStream, GUID_NULL, __uuidof(ICodecAPI), (void**)&codecApi);
         if (FAILED(hr) || !codecApi) {
             log::debug("Video encoder does not expose ICodecAPI: {:#x}", (uint32_t)hr);
             return;
@@ -661,16 +686,16 @@ struct MediaFoundationBackend::State {
         if (FAILED(hr)) log::debug("Video encoder rejected B-frame count: {:#x}", (uint32_t)hr);
     }
 
-    bool configureWriter(Config const& cfg) {
+    bool configureWriter(Segment& seg) {
         auto outputType = ComPtr<IMFMediaType>();
         auto inputType = ComPtr<IMFMediaType>();
         HRESULT hr = MFCreateMediaType(&outputType);
         if (FAILED(hr)) return false;
 
-        GUID videoSubtype = cfg.codec == "hevc" ? MFVideoFormat_HEVC : MFVideoFormat_H264;
+        GUID videoSubtype = config.codec == "hevc" ? MFVideoFormat_HEVC : MFVideoFormat_H264;
         outputType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         outputType->SetGUID(MF_MT_SUBTYPE, videoSubtype);
-        outputType->SetUINT32(MF_MT_AVG_BITRATE, (UINT32)cfg.bitrateMbps * 1'000'000);
+        outputType->SetUINT32(MF_MT_AVG_BITRATE, (UINT32)config.bitrateMbps * 1'000'000);
         MFSetAttributeSize(outputType.Get(), MF_MT_FRAME_SIZE, width, height);
         MFSetAttributeRatio(outputType.Get(), MF_MT_FRAME_RATE, fps, 1);
         MFSetAttributeRatio(outputType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
@@ -681,7 +706,7 @@ struct MediaFoundationBackend::State {
             outputType->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
         }
         setColorInfo(outputType.Get());
-        hr = writer->AddStream(outputType.Get(), &videoStream);
+        hr = seg.writer->AddStream(outputType.Get(), &seg.videoStream);
         if (FAILED(hr)) {
             log::warn("Media Foundation does not support the requested video output: {:#x}", (uint32_t)hr);
             return false;
@@ -700,12 +725,12 @@ struct MediaFoundationBackend::State {
             log::warn("No hardware Media Foundation encoder supports the requested format");
             return false;
         }
-        hr = writer->SetInputMediaType(videoStream, inputType.Get(), nullptr);
+        hr = seg.writer->SetInputMediaType(seg.videoStream, inputType.Get(), nullptr);
         if (FAILED(hr)) {
             log::warn("Media Foundation rejected D3D11 NV12 video input: {:#x}", (uint32_t)hr);
             return false;
         }
-        configureLowLatency();
+        configureLowLatency(seg);
 
         if (!audio) return true;
 
@@ -721,7 +746,7 @@ struct MediaFoundationBackend::State {
         outputType->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24'000);
         outputType->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0);
         outputType->SetUINT32(MF_MT_AUDIO_PREFER_WAVEFORMATEX, TRUE);
-        hr = writer->AddStream(outputType.Get(), &audioStream);
+        hr = seg.writer->AddStream(outputType.Get(), &seg.audioStream);
         if (FAILED(hr)) {
             log::warn("Media Foundation AAC output is unavailable: {:#x}", (uint32_t)hr);
             return false;
@@ -739,11 +764,95 @@ struct MediaFoundationBackend::State {
             MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
             sampleRate * AudioCapture::kChannels * sizeof(float)
         );
-        hr = writer->SetInputMediaType(audioStream, inputType.Get(), nullptr);
+        hr = seg.writer->SetInputMediaType(seg.audioStream, inputType.Get(), nullptr);
         if (FAILED(hr)) {
             log::warn("Media Foundation rejected float PCM audio input: {:#x}", (uint32_t)hr);
             return false;
         }
+        return true;
+    }
+
+    std::unique_ptr<Segment> createSegment(std::filesystem::path const& file) {
+        ComPtr<IMFAttributes> attributes;
+        HRESULT hr = MFCreateAttributes(&attributes, 4);
+        if (FAILED(hr)) return nullptr;
+        hr = attributes->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+        if (SUCCEEDED(hr)) hr = attributes->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
+        if (SUCCEEDED(hr)) hr = attributes->SetUINT32(MF_LOW_LATENCY, TRUE);
+        if (SUCCEEDED(hr)) hr = attributes->SetUnknown(MF_SINK_WRITER_D3D_MANAGER, deviceManager.Get());
+        if (FAILED(hr)) {
+            log::warn("Cannot configure the Media Foundation D3D11 path: {:#x}", (uint32_t)hr);
+            return nullptr;
+        }
+
+        auto seg = std::make_unique<Segment>();
+        seg->file = file;
+        hr = MFCreateSinkWriterFromURL(file.c_str(), nullptr, attributes.Get(), &seg->writer);
+        if (FAILED(hr)) {
+            log::warn("Cannot create Media Foundation sink writer: {:#x}", (uint32_t)hr);
+            return nullptr;
+        }
+        if (!configureWriter(*seg)) return nullptr;
+        hr = seg->writer->BeginWriting();
+        if (FAILED(hr)) {
+            log::warn("Cannot begin Media Foundation writing: {:#x}", (uint32_t)hr);
+            return nullptr;
+        }
+        return seg;
+    }
+
+    void finalizeSegment(Segment& seg) {
+        if (seg.writer) {
+            HRESULT hr = seg.writer->Finalize();
+            if (FAILED(hr)) log::error("Media Foundation finalization failed: {:#x}", (uint32_t)hr);
+            seg.writer.Reset();
+        }
+        if (seg.closed) std::exchange(seg.closed, nullptr)();
+    }
+
+    void retire(std::unique_ptr<Segment> seg) {
+        closer.post([this, owned = std::shared_ptr<Segment>(std::move(seg))] {
+            ComScope com;
+            finalizeSegment(*owned);
+        });
+    }
+
+    bool beginRoll(std::filesystem::path const& file, std::function<void()> const& onClosed) {
+        if (!current || rolling || closer.outstanding() >= kMaxClosing) return false;
+        rolling = true;
+        current->closed = onClosed;
+        preparer.post([this, file] {
+            ComScope com;
+            auto seg = createSegment(file);
+            if (!seg) {
+                std::error_code ec;
+                std::filesystem::remove(file, ec);
+            }
+            std::lock_guard lock(upcomingMutex);
+            if (seg) {
+                upcoming = std::move(seg);
+                upcomingReady = true;
+            } else {
+                upcomingFailed = true;
+            }
+        });
+        return true;
+    }
+
+    bool advance(int64_t ptsUs) {
+        if (upcomingFailed) return false;
+        if (!upcomingReady) return true;
+        std::unique_ptr<Segment> fresh;
+        {
+            std::lock_guard lock(upcomingMutex);
+            fresh = std::move(upcoming);
+            upcomingReady = false;
+        }
+        rolling = false;
+        fresh->baseUs = ptsUs;
+        std::lock_guard lock(writerMutex);
+        retire(std::move(current));
+        current = std::move(fresh);
         return true;
     }
 
@@ -771,6 +880,7 @@ struct MediaFoundationBackend::State {
         auto size = view->getFrameSize();
         width = (int)size.width & ~1;
         height = (int)size.height & ~1;
+        config = cfg;
         fps = std::max(1, cfg.fps);
         audio = cfg.audio;
         sampleRate = cfg.audioRate;
@@ -791,35 +901,11 @@ struct MediaFoundationBackend::State {
             return false;
         }
 
-        ComPtr<IMFAttributes> attributes;
-        hr = MFCreateAttributes(&attributes, 4);
-        if (FAILED(hr)) return false;
-        hr = attributes->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
-        if (SUCCEEDED(hr)) hr = attributes->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
-        if (SUCCEEDED(hr)) hr = attributes->SetUINT32(MF_LOW_LATENCY, TRUE);
-        if (SUCCEEDED(hr)) hr = attributes->SetUnknown(MF_SINK_WRITER_D3D_MANAGER, deviceManager.Get());
-        if (FAILED(hr)) {
-            log::warn("Cannot configure the Media Foundation D3D11 path: {:#x}", (uint32_t)hr);
-            return false;
-        }
-
-        writer.Reset();
-        hr = MFCreateSinkWriterFromURL(file.c_str(), nullptr, attributes.Get(), &writer);
-        if (FAILED(hr)) {
-            log::warn("Cannot create Media Foundation sink writer: {:#x}", (uint32_t)hr);
-            return false;
-        }
-        if (!configureWriter(cfg)) return false;
-        hr = writer->BeginWriting();
-        if (FAILED(hr)) {
-            log::warn("Cannot begin Media Foundation writing: {:#x}", (uint32_t)hr);
-            return false;
-        }
-        writing = true;
-        return true;
+        current = createSegment(file);
+        return current != nullptr;
     }
 
-    bool writeAudio() {
+    bool writeAudio(Segment& seg) {
         auto& capture = AudioCapture::get();
         std::array<float, kAudioChunk * AudioCapture::kChannels> pcm;
         while (true) {
@@ -844,28 +930,37 @@ struct MediaFoundationBackend::State {
             if (FAILED(hr)) return false;
             hr = sample->AddBuffer(buffer.Get());
             if (FAILED(hr)) return false;
-            LONGLONG sampleTime = audioFrames * 10'000'000LL / sampleRate;
+            LONGLONG sampleTime = seg.audioFrames * 10'000'000LL / sampleRate;
             LONGLONG duration = (LONGLONG)frames * 10'000'000LL / sampleRate;
             hr = sample->SetSampleTime(sampleTime);
             if (SUCCEEDED(hr)) hr = sample->SetSampleDuration(duration);
             if (FAILED(hr)) return false;
-            hr = writer->WriteSample(audioStream, sample.Get());
+            hr = seg.writer->WriteSample(seg.audioStream, sample.Get());
             if (FAILED(hr)) return false;
-            audioFrames += frames;
+            seg.audioFrames += frames;
         }
     }
 
     void shutdown(bool finalize) {
-        if (writer && writing && finalize) {
+        preparer.drain();
+        {
+            std::lock_guard lock(upcomingMutex);
+            if (upcoming) {
+                auto file = upcoming->file;
+                upcoming.reset();
+                std::error_code ec;
+                std::filesystem::remove(file, ec);
+            }
+        }
+        closer.drain();
+        if (current && finalize) {
             std::lock_guard lock(writerMutex);
-            if (audio && !writeAudio()) {
+            if (audio && !writeAudio(*current)) {
                 log::error("Media Foundation audio drain failed");
             }
-            HRESULT hr = writer->Finalize();
-            if (FAILED(hr)) log::error("Media Foundation finalization failed: {:#x}", (uint32_t)hr);
+            finalizeSegment(*current);
         }
-        writing = false;
-        writer.Reset();
+        current.reset();
         if (gl.deleteFramebuffers) {
             if (captureFramebuffer) gl.deleteFramebuffers(1, &captureFramebuffer);
             if (resolveFramebuffer) gl.deleteFramebuffers(1, &resolveFramebuffer);
@@ -932,11 +1027,16 @@ void MediaFoundationBackend::submit(int64_t ptsUs) {
     auto& state = *m_state;
     if (state.audio) {
         std::lock_guard lock(state.writerMutex);
-        if (!state.writeAudio()) {
+        if (!state.writeAudio(*state.current)) {
             m_failed = true;
             log::error("Media Foundation audio write failed");
             return;
         }
+    }
+    if (!state.advance(ptsUs)) {
+        m_failed = true;
+        log::error("Cannot prepare the next Media Foundation recording segment");
+        return;
     }
 
     auto view = CCDirector::get() ? CCDirector::get()->getOpenGLView() : nullptr;
@@ -1044,7 +1144,7 @@ void MediaFoundationBackend::submit(int64_t ptsUs) {
     }
     if (SUCCEEDED(hr)) {
         step = "SetSampleTime";
-        hr = sample->SetSampleTime(ptsUs * 10);
+        hr = sample->SetSampleTime(std::max<int64_t>(0, ptsUs - state.current->baseUs) * 10);
     }
     if (SUCCEEDED(hr)) {
         step = "SetSampleDuration";
@@ -1053,7 +1153,7 @@ void MediaFoundationBackend::submit(int64_t ptsUs) {
     if (SUCCEEDED(hr)) {
         step = "WriteSample";
         std::lock_guard lock(state.writerMutex);
-        hr = state.writer->WriteSample(state.videoStream, sample.Get());
+        hr = state.current->writer->WriteSample(state.current->videoStream, sample.Get());
     }
     if (FAILED(hr)) {
         state.slotPool->release(slotIndex, generation);
@@ -1063,6 +1163,11 @@ void MediaFoundationBackend::submit(int64_t ptsUs) {
     }
     state.writeStage.add(State::ticks() - converted);
     state.finishFrame(m_dropped);
+}
+
+bool MediaFoundationBackend::roll(std::filesystem::path const& next, std::function<void()> const& onClosed) {
+    if (!m_state || m_failed) return false;
+    return m_state->beginRoll(next, onClosed);
 }
 
 void MediaFoundationBackend::stop(int64_t) {

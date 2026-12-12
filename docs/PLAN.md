@@ -45,7 +45,12 @@ Kept clips are renamed to:
 <output folder>/<level name> (<level id>)/<timestamp>_<start>-<end>.mp4
 ```
 
-All other clips are deleted. On Android, the encoder is reused from one attempt to the next: the output switches to a new file at the next keyframe, and the previous file is finalized in the background.
+All other clips are deleted. Recording keeps running from one attempt to the next on every backend: the output switches to a new file and the previous file is finalized in the background.
+
+- Android reuses the encoder and switches files at the next keyframe.
+- Windows cannot retarget a sink writer or an `ffmpeg` process to a new file, so the next file's writer or process is started in the background. Frames go to the new file once it is ready, and the previous one is finalized on a worker thread.
+
+If a switch cannot start, for example because earlier files are still being finalized, the recording is stopped and started again.
 
 ## Windows
 

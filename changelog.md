@@ -8,6 +8,7 @@
 - Recordings made in a level are saved to a folder for that level.
 - Windows: GPU recording through Media Foundation, with FFmpeg as a fallback.
 - Android: finished recordings now appear in the gallery.
+- Auto record keeps recording between attempts on Windows instead of stopping and restarting, as Android already did.
 
 # v0.1.0
 

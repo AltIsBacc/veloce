@@ -56,7 +56,8 @@ void FFmpegProcess::closeInput() {
 }
 
 std::string FFmpegProcess::createAudioPipe() {
-    auto name = L"\\\\.\\pipe\\veloce-audio-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
+    static std::atomic<unsigned> counter = 0;
+    auto name = L"\\\\.\\pipe\\veloce-audio-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()) + L"-" + std::to_wstring(counter++);
     HANDLE h = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_OUTBOUND, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 1 << 20, 0, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) return {};
     m_audioPipe = h;

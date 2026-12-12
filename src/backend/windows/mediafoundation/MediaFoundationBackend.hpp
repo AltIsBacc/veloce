@@ -2,6 +2,8 @@
 #include "../../../core/Backend.hpp"
 #include <atomic>
 #include <cstdint>
+#include <filesystem>
+#include <functional>
 #include <memory>
 
 namespace rec {
@@ -13,6 +15,7 @@ namespace rec {
         bool start(Config const& cfg, std::filesystem::path const& outFile) override;
         void submit(int64_t ptsUs) override;
         void stop(int64_t endPtsUs) override;
+        bool roll(std::filesystem::path const& next, std::function<void()> const& onClosed) override;
         bool ok() const override { return !m_failed; }
         uint64_t dropped() const override { return m_dropped; }
 

@@ -30,6 +30,10 @@ void WindowsBackend::stop(int64_t endPtsUs) {
     if (m_active) m_active->stop(endPtsUs);
 }
 
+bool WindowsBackend::roll(std::filesystem::path const& next, std::function<void()> const& onClosed) {
+    return m_active && m_active->roll(next, onClosed);
+}
+
 bool WindowsBackend::ok() const {
     return !m_active || m_active->ok();
 }
