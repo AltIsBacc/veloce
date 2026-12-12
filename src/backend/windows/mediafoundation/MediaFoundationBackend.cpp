@@ -26,7 +26,8 @@ namespace rec {
 
 namespace {
     constexpr size_t kMinSlots = 3;
-    constexpr size_t kMaxSlots = 8;
+    constexpr size_t kInitialSlots = 8;
+    constexpr size_t kMaxSlots = 32;
     constexpr size_t kSlotBudgetBytes = 256ull * 1024 * 1024;
     constexpr size_t kAudioChunk = 1024;
     constexpr GLenum kGlFramebuffer = 0x8D40;
@@ -82,7 +83,7 @@ namespace {
         std::mutex mutex;
         std::array<bool, kMaxSlots> busy{};
         std::array<uint64_t, kMaxSlots> generations{};
-        size_t count = kMinSlots;
+        size_t count = 0;
         size_t producer = 0;
 
         bool acquire(size_t& index, uint64_t& generation) {
@@ -199,7 +200,8 @@ struct MediaFoundationBackend::State {
     LockInteropObjectsFn lockObjects = nullptr;
     UnlockInteropObjectsFn unlockObjects = nullptr;
     std::array<Slot, kMaxSlots> slots;
-    size_t slotCount = kMinSlots;
+    size_t slotLimit = kMinSlots;
+    bool poolExhaustedLogged = false;
     StageTime glStage;
     StageTime convertStage;
     StageTime writeStage;
@@ -503,30 +505,53 @@ struct MediaFoundationBackend::State {
         GLint previousTexture = 0;
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture);
         size_t frameBytes = (size_t)width * height * 4 + (size_t)width * height * 3 / 2;
-        slotCount = std::clamp(kSlotBudgetBytes / frameBytes, kMinSlots, kMaxSlots);
-        slotPool->count = slotCount;
+        slotLimit = std::clamp(kSlotBudgetBytes / frameBytes, kMinSlots, kMaxSlots);
+        size_t initialSlots = std::min(slotLimit, kInitialSlots);
         bool good = true;
-        for (size_t index = 0; index < slotCount; ++index) {
-            auto& slot = slots[index];
-            if (!initializeSlot(slot)) {
+        for (size_t index = 0; index < initialSlots; ++index) {
+            if (!createSlot(slots[index])) {
                 good = false;
                 break;
             }
-
-            glGenTextures(1, &slot.glTexture);
-            glBindTexture(GL_TEXTURE_2D, slot.glTexture);
-            slot.interopObject = registerObject(
-                interopDevice, slot.texture.Get(), slot.glTexture,
-                kGlTexture2D, kWglAccessReadWrite
-            );
-            if (!slot.interopObject) {
-                log::warn("Cannot register a D3D11 frame texture with OpenGL");
-                good = false;
-                break;
-            }
+            slotPool->count = index + 1;
         }
         glBindTexture(GL_TEXTURE_2D, (GLuint)previousTexture);
         return good && initializeCaptureFbos();
+    }
+
+    bool createSlot(Slot& slot) {
+        if (!initializeSlot(slot)) return false;
+
+        glGenTextures(1, &slot.glTexture);
+        glBindTexture(GL_TEXTURE_2D, slot.glTexture);
+        slot.interopObject = registerObject(
+            interopDevice, slot.texture.Get(), slot.glTexture,
+            kGlTexture2D, kWglAccessReadWrite
+        );
+        if (!slot.interopObject) {
+            log::warn("Cannot register a D3D11 frame texture with OpenGL");
+            return false;
+        }
+        return true;
+    }
+
+    bool growSlotPool() {
+        size_t index = slotPool->count;
+        if (index >= slotLimit) return false;
+
+        GLint previousTexture = 0;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture);
+        bool good = createSlot(slots[index]);
+        glBindTexture(GL_TEXTURE_2D, (GLuint)previousTexture);
+        if (!good) {
+            slotLimit = index;
+            return false;
+        }
+
+        std::lock_guard lock(slotPool->mutex);
+        slotPool->count = index + 1;
+        log::debug("Encoder is holding every frame slot, growing the pool to {}", slotPool->count);
+        return true;
     }
 
     GLenum captureFrame(Slot& slot) {
@@ -749,10 +774,11 @@ struct MediaFoundationBackend::State {
         }
 
         ComPtr<IMFAttributes> attributes;
-        hr = MFCreateAttributes(&attributes, 3);
+        hr = MFCreateAttributes(&attributes, 4);
         if (FAILED(hr)) return false;
         hr = attributes->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
         if (SUCCEEDED(hr)) hr = attributes->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
+        if (SUCCEEDED(hr)) hr = attributes->SetUINT32(MF_LOW_LATENCY, TRUE);
         if (SUCCEEDED(hr)) hr = attributes->SetUnknown(MF_SINK_WRITER_D3D_MANAGER, deviceManager.Get());
         if (FAILED(hr)) {
             log::warn("Cannot configure the Media Foundation D3D11 path: {:#x}", (uint32_t)hr);
@@ -887,6 +913,15 @@ bool MediaFoundationBackend::start(Config const& cfg, std::filesystem::path cons
 void MediaFoundationBackend::submit(int64_t ptsUs) {
     if (!m_state || m_failed) return;
     auto& state = *m_state;
+    if (state.audio) {
+        std::lock_guard lock(state.writerMutex);
+        if (!state.writeAudio()) {
+            m_failed = true;
+            log::error("Media Foundation audio write failed");
+            return;
+        }
+    }
+
     auto view = CCDirector::get() ? CCDirector::get()->getOpenGLView() : nullptr;
     if (!view) {
         m_failed = true;
@@ -909,9 +944,15 @@ void MediaFoundationBackend::submit(int64_t ptsUs) {
 
     size_t slotIndex = 0;
     uint64_t generation = 0;
-    if (!state.slotPool->acquire(slotIndex, generation)) {
+    bool acquired = state.slotPool->acquire(slotIndex, generation);
+    if (!acquired && state.growSlotPool()) acquired = state.slotPool->acquire(slotIndex, generation);
+    if (!acquired) {
         state.glErrorStreak = 0;
         ++m_dropped;
+        if (!state.poolExhaustedLogged) {
+            log::warn("Dropping frames because the encoder is holding all {} frame slots", state.slotPool->count);
+            state.poolExhaustedLogged = true;
+        }
         return;
     }
     auto& slot = state.slots[slotIndex];
@@ -991,10 +1032,6 @@ void MediaFoundationBackend::submit(int64_t ptsUs) {
         step = "WriteSample";
         std::lock_guard lock(state.writerMutex);
         hr = state.writer->WriteSample(state.videoStream, sample.Get());
-        if (SUCCEEDED(hr) && state.audio) {
-            step = "WriteAudio";
-            if (!state.writeAudio()) hr = E_FAIL;
-        }
     }
     if (FAILED(hr)) {
         state.slotPool->release(slotIndex, generation);
