@@ -11,6 +11,7 @@
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <GL/gl.h>
+#include <codecapi.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -133,6 +134,13 @@ namespace {
             return nullptr;
         }
         return reinterpret_cast<T>(proc);
+    }
+
+    void setColorInfo(IMFMediaType* type) {
+        type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+        type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+        type->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+        type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
     }
 
     bool hasExtension(char const* extensions, char const* extension) {
@@ -293,9 +301,28 @@ struct MediaFoundationBackend::State {
         if (FAILED(hr)) return false;
         hr = videoDevice->CreateVideoProcessor(processorEnumerator.Get(), 0, &processor);
         if (FAILED(hr)) return false;
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE source{};
+        source.RGB_Range = 0;
+        source.YCbCr_Matrix = 1;
+        source.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+        videoContext->VideoProcessorSetStreamColorSpace(processor.Get(), 0, &source);
+
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE target{};
+        target.RGB_Range = 0;
+        target.YCbCr_Matrix = 1;
+        target.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+        videoContext->VideoProcessorSetOutputColorSpace(processor.Get(), &target);
+
         videoContext->VideoProcessorSetStreamFrameFormat(
             processor.Get(), 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE
         );
+        videoContext->VideoProcessorSetStreamAutoProcessingMode(processor.Get(), 0, FALSE);
+        videoContext->VideoProcessorSetStreamAlpha(processor.Get(), 0, FALSE, 1.0f);
+
+        RECT full{0, 0, width, height};
+        videoContext->VideoProcessorSetStreamSourceRect(processor.Get(), 0, TRUE, &full);
+        videoContext->VideoProcessorSetStreamDestRect(processor.Get(), 0, TRUE, &full);
+        videoContext->VideoProcessorSetOutputTargetRect(processor.Get(), TRUE, &full);
         return true;
     }
 
@@ -367,9 +394,13 @@ struct MediaFoundationBackend::State {
         if (FAILED(hr)) return false;
 
         desc.Format = DXGI_FORMAT_NV12;
-        desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
         desc.MiscFlags = 0;
         hr = device->CreateTexture2D(&desc, nullptr, &slot.encoderTexture);
+        if (FAILED(hr)) {
+            desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+            hr = device->CreateTexture2D(&desc, nullptr, &slot.encoderTexture);
+        }
         if (FAILED(hr)) return false;
 
         D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inputDesc{};
@@ -452,6 +483,14 @@ struct MediaFoundationBackend::State {
         glGetIntegerv(GL_READ_BUFFER, &previousReadBuffer);
         glGetIntegerv(GL_DRAW_BUFFER, &previousDrawBuffer);
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture);
+        GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
+        GLboolean colorMask[4];
+        GLfloat clearColor[4];
+        glGetBooleanv(GL_COLOR_WRITEMASK, colorMask);
+        glGetFloatv(GL_COLOR_CLEAR_VALUE, clearColor);
+        glDisable(GL_SCISSOR_TEST);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        while (glGetError() != GL_NO_ERROR) {}
 
         gl.bindFramebuffer(kGlReadFramebuffer, 0);
         glReadBuffer(kGlBack);
@@ -478,8 +517,15 @@ struct MediaFoundationBackend::State {
                 0, 0, width, height, 0, height, width, 0,
                 GL_COLOR_BUFFER_BIT, GL_NEAREST
             );
+            glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
+            glClearColor(0.f, 0.f, 0.f, 1.f);
+            glClear(GL_COLOR_BUFFER_BIT);
             glFlush();
         }
+
+        glColorMask(colorMask[0], colorMask[1], colorMask[2], colorMask[3]);
+        glClearColor(clearColor[0], clearColor[1], clearColor[2], clearColor[3]);
+        if (scissor) glEnable(GL_SCISSOR_TEST);
 
         gl.bindFramebuffer(kGlReadFramebuffer, (GLuint)previousReadFramebuffer);
         gl.bindFramebuffer(kGlDrawFramebuffer, (GLuint)previousDrawFramebuffer);
@@ -539,6 +585,12 @@ struct MediaFoundationBackend::State {
         MFSetAttributeRatio(outputType.Get(), MF_MT_FRAME_RATE, fps, 1);
         MFSetAttributeRatio(outputType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
         outputType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        if (videoSubtype == MFVideoFormat_HEVC) {
+            outputType->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_420_8);
+        } else {
+            outputType->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High);
+        }
+        setColorInfo(outputType.Get());
         hr = writer->AddStream(outputType.Get(), &videoStream);
         if (FAILED(hr)) {
             log::warn("Media Foundation does not support the requested video output: {:#x}", (uint32_t)hr);
@@ -553,6 +605,7 @@ struct MediaFoundationBackend::State {
         MFSetAttributeRatio(inputType.Get(), MF_MT_FRAME_RATE, fps, 1);
         MFSetAttributeRatio(inputType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
         inputType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        setColorInfo(inputType.Get());
         if (!hasHardwareEncoder(MFVideoFormat_NV12, videoSubtype)) {
             log::warn("No hardware Media Foundation encoder supports the requested format");
             return false;
@@ -644,9 +697,10 @@ struct MediaFoundationBackend::State {
         }
 
         ComPtr<IMFAttributes> attributes;
-        hr = MFCreateAttributes(&attributes, 2);
+        hr = MFCreateAttributes(&attributes, 3);
         if (FAILED(hr)) return false;
         hr = attributes->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+        if (SUCCEEDED(hr)) hr = attributes->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
         if (SUCCEEDED(hr)) hr = attributes->SetUnknown(MF_SINK_WRITER_D3D_MANAGER, deviceManager.Get());
         if (FAILED(hr)) {
             log::warn("Cannot configure the Media Foundation D3D11 path: {:#x}", (uint32_t)hr);
@@ -848,34 +902,58 @@ void MediaFoundationBackend::submit(int64_t ptsUs) {
 
     ComPtr<IMFMediaBuffer> buffer;
     ComPtr<IMFTrackedSample> sample;
+    UINT32 length = 0;
+    char const* step = "MFCreateDXGISurfaceBuffer";
     hr = MFCreateDXGISurfaceBuffer(
         __uuidof(ID3D11Texture2D), slot.encoderTexture.Get(), 0, FALSE, &buffer
     );
-    if (SUCCEEDED(hr)) hr = MFCreateTrackedSample(&sample);
-    if (SUCCEEDED(hr)) hr = sample->AddBuffer(buffer.Get());
-    if (SUCCEEDED(hr)) hr = sample->SetSampleTime(ptsUs * 10);
-    if (SUCCEEDED(hr)) hr = sample->SetSampleDuration(10'000'000LL / state.fps);
-    SlotReleaser* releaser = nullptr;
     if (SUCCEEDED(hr)) {
+        step = "MFCalculateImageSize";
+        hr = MFCalculateImageSize(MFVideoFormat_NV12, state.width, state.height, &length);
+    }
+    if (SUCCEEDED(hr)) {
+        step = "SetCurrentLength";
+        hr = buffer->SetCurrentLength(length);
+    }
+    if (SUCCEEDED(hr)) {
+        step = "MFCreateTrackedSample";
+        hr = MFCreateTrackedSample(&sample);
+    }
+    if (SUCCEEDED(hr)) {
+        step = "AddBuffer";
+        hr = sample->AddBuffer(buffer.Get());
+    }
+    if (SUCCEEDED(hr)) {
+        step = "SetSampleTime";
+        hr = sample->SetSampleTime(ptsUs * 10);
+    }
+    if (SUCCEEDED(hr)) {
+        step = "SetSampleDuration";
+        hr = sample->SetSampleDuration(10'000'000LL / state.fps);
+    }
+    if (SUCCEEDED(hr)) {
+        step = "SetAllocator";
         auto pool = state.slotPool;
-        releaser = new SlotReleaser([pool, slotIndex, generation] {
+        auto* releaser = new SlotReleaser([pool, slotIndex, generation] {
             pool->release(slotIndex, generation);
         });
         hr = sample->SetAllocator(releaser, nullptr);
         releaser->Release();
     }
     if (SUCCEEDED(hr)) {
+        step = "WriteSample";
         std::lock_guard lock(state.writerMutex);
         hr = state.writer->WriteSample(
             state.videoStream, static_cast<IMFSample*>(sample.Get())
         );
         if (SUCCEEDED(hr) && state.audio) {
+            step = "WriteAudio";
             if (!state.writeAudio()) hr = E_FAIL;
         }
     }
     if (FAILED(hr)) {
         state.slotPool->release(slotIndex, generation);
-        log::error("Media Foundation frame submission failed: {:#x}", (uint32_t)hr);
+        log::error("Media Foundation frame submission failed in {}: {:#x}", step, (uint32_t)hr);
         m_failed = true;
         return;
     }
