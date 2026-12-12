@@ -51,7 +51,11 @@ namespace {
         return [pending, dest] {
             std::error_code ec;
             std::filesystem::rename(pending, dest, ec);
-            if (!ec) rec::scanMedia(dest);
+            if (ec) return;
+            rec::scanMedia(dest);
+            queueInMainThread([] {
+                Notification::create("Recording saved", NotificationIcon::Success)->show();
+            });
         };
     }
 
