@@ -1,6 +1,6 @@
 #include "FFmpegBackend.hpp"
 #include "Encoders.hpp"
-#include "../../core/AudioCapture.hpp"
+#include "../../../core/AudioCapture.hpp"
 #include <Geode/Geode.hpp>
 #include <chrono>
 

@@ -1,6 +1,6 @@
 #include "WindowsBackend.hpp"
-#include "FFmpegBackend.hpp"
-#include "MediaFoundationBackend.hpp"
+#include "ffmpeg/FFmpegBackend.hpp"
+#include "mediafoundation/MediaFoundationBackend.hpp"
 #include <Geode/Geode.hpp>
 
 using namespace geode::prelude;
