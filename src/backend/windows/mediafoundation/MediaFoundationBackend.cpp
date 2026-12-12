@@ -1,9 +1,11 @@
 #include "MediaFoundationBackend.hpp"
+#include "SlotReleaser.hpp"
 #include "../../../core/AudioCapture.hpp"
 #include <Geode/Geode.hpp>
 #include <Windows.h>
+#include <d3d10.h>
 #include <d3d11.h>
-#include <dxgi.h>
+#include <dxgi1_2.h>
 #include <mfapi.h>
 #include <mferror.h>
 #include <mfidl.h>
@@ -11,7 +13,10 @@
 #include <GL/gl.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
+#include <functional>
+#include <memory>
 #include <mutex>
 
 using namespace geode::prelude;
@@ -21,9 +26,24 @@ namespace rec {
 namespace {
     constexpr size_t kSlots = 3;
     constexpr size_t kAudioChunk = 1024;
+    constexpr GLenum kGlFramebuffer = 0x8D40;
+    constexpr GLenum kGlReadFramebuffer = 0x8CA8;
+    constexpr GLenum kGlDrawFramebuffer = 0x8CA9;
+    constexpr GLenum kGlReadFramebufferBinding = 0x8CAA;
+    constexpr GLenum kGlDrawFramebufferBinding = 0x8CA6;
+    constexpr GLenum kGlColorAttachment0 = 0x8CE0;
+    constexpr GLenum kGlFramebufferComplete = 0x8CD5;
+    constexpr GLenum kGlSampleBuffers = 0x80A8;
+    constexpr GLenum kGlBack = 0x0405;
     constexpr GLenum kWglAccessReadWrite = 0x0001;
     constexpr GLenum kGlTexture2D = 0x0DE1;
 
+    using GenFramebuffersFn = void(APIENTRY*)(GLsizei, GLuint*);
+    using DeleteFramebuffersFn = void(APIENTRY*)(GLsizei, GLuint const*);
+    using BindFramebufferFn = void(APIENTRY*)(GLenum, GLuint);
+    using FramebufferTexture2DFn = void(APIENTRY*)(GLenum, GLenum, GLenum, GLuint, GLint);
+    using CheckFramebufferStatusFn = GLenum(APIENTRY*)(GLenum);
+    using BlitFramebufferFn = void(APIENTRY*)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
     using OpenInteropDeviceFn = HANDLE(WINAPI*)(void*);
     using CloseInteropDeviceFn = BOOL(WINAPI*)(HANDLE);
     using RegisterInteropObjectFn = HANDLE(WINAPI*)(HANDLE, void*, GLuint, GLenum, GLenum);
@@ -31,6 +51,56 @@ namespace {
     using LockInteropObjectsFn = BOOL(WINAPI*)(HANDLE, GLint, HANDLE*);
     using UnlockInteropObjectsFn = BOOL(WINAPI*)(HANDLE, GLint, HANDLE*);
     using GetExtensionsStringFn = char const*(WINAPI*)(HDC);
+
+    template <class T>
+    T getWglProc(char const* name);
+
+    struct GLFunctions {
+        GenFramebuffersFn genFramebuffers = nullptr;
+        DeleteFramebuffersFn deleteFramebuffers = nullptr;
+        BindFramebufferFn bindFramebuffer = nullptr;
+        FramebufferTexture2DFn framebufferTexture2D = nullptr;
+        CheckFramebufferStatusFn checkFramebufferStatus = nullptr;
+        BlitFramebufferFn blitFramebuffer = nullptr;
+
+        bool load() {
+            genFramebuffers = getWglProc<GenFramebuffersFn>("glGenFramebuffers");
+            deleteFramebuffers = getWglProc<DeleteFramebuffersFn>("glDeleteFramebuffers");
+            bindFramebuffer = getWglProc<BindFramebufferFn>("glBindFramebuffer");
+            framebufferTexture2D = getWglProc<FramebufferTexture2DFn>("glFramebufferTexture2D");
+            checkFramebufferStatus = getWglProc<CheckFramebufferStatusFn>("glCheckFramebufferStatus");
+            blitFramebuffer = getWglProc<BlitFramebufferFn>("glBlitFramebuffer");
+            return genFramebuffers && deleteFramebuffers && bindFramebuffer &&
+                framebufferTexture2D && checkFramebufferStatus && blitFramebuffer;
+        }
+    };
+
+    struct SlotPool {
+        std::mutex mutex;
+        std::array<bool, kSlots> busy{};
+        std::array<uint64_t, kSlots> generations{};
+        size_t producer = 0;
+
+        bool acquire(size_t& index, uint64_t& generation) {
+            std::lock_guard lock(mutex);
+            for (size_t n = 0; n < kSlots; ++n) {
+                size_t candidate = (producer + n) % kSlots;
+                if (!busy[candidate]) {
+                    busy[candidate] = true;
+                    producer = (candidate + 1) % kSlots;
+                    index = candidate;
+                    generation = ++generations[candidate];
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        void release(size_t index, uint64_t generation) {
+            std::lock_guard lock(mutex);
+            if (generations[index] == generation) busy[index] = false;
+        }
+    };
 
     template <class T>
     class ComPtr {
@@ -82,13 +152,23 @@ namespace {
 struct MediaFoundationBackend::State {
     struct Slot {
         ComPtr<ID3D11Texture2D> texture;
+        ComPtr<ID3D11Texture2D> encoderTexture;
+        ComPtr<ID3D11VideoProcessorInputView> inputView;
+        ComPtr<ID3D11VideoProcessorOutputView> outputView;
         HANDLE interopObject = nullptr;
         GLuint glTexture = 0;
     };
 
     ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> deviceContext;
+    ComPtr<ID3D11VideoDevice> videoDevice;
+    ComPtr<ID3D11VideoContext> videoContext;
+    ComPtr<ID3D11VideoProcessorEnumerator> processorEnumerator;
+    ComPtr<ID3D11VideoProcessor> processor;
     ComPtr<IMFDXGIDeviceManager> deviceManager;
     ComPtr<IMFSinkWriter> writer;
+    GLFunctions gl;
+    std::shared_ptr<SlotPool> slotPool = std::make_shared<SlotPool>();
     HANDLE interopDevice = nullptr;
     OpenInteropDeviceFn openInteropDevice = nullptr;
     CloseInteropDeviceFn closeInteropDevice = nullptr;
@@ -105,14 +185,216 @@ struct MediaFoundationBackend::State {
     int fps = 60;
     int sampleRate = 48000;
     int64_t audioFrames = 0;
+    UINT frameNumber = 0;
     bool audio = false;
+    bool resolveMultisample = false;
     bool mfStarted = false;
     bool writing = false;
     bool comInitialized = false;
-    size_t producer = 0;
+    bool sizeMismatchLogged = false;
+    bool glErrorLogged = false;
+    unsigned glErrorStreak = 0;
+    GLuint captureFramebuffer = 0;
+    GLuint resolveFramebuffer = 0;
+    GLuint resolveTexture = 0;
+    LUID adapterLuid{};
     std::mutex writerMutex;
 
+    bool initializeDevice() {
+        ComPtr<IDXGIFactory1> factory;
+        HRESULT hr = CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&factory);
+        if (FAILED(hr)) {
+            log::warn("Cannot create DXGI factory: {:#x}", (uint32_t)hr);
+            return false;
+        }
+
+        for (UINT index = 0;; ++index) {
+            ComPtr<IDXGIAdapter1> adapter;
+            hr = factory->EnumAdapters1(index, &adapter);
+            if (hr == DXGI_ERROR_NOT_FOUND) break;
+            if (FAILED(hr)) {
+                log::warn("Cannot enumerate DXGI adapters: {:#x}", (uint32_t)hr);
+                return false;
+            }
+
+            DXGI_ADAPTER_DESC1 desc{};
+            if (FAILED(adapter->GetDesc1(&desc)) || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) continue;
+
+            D3D_FEATURE_LEVEL featureLevel{};
+            hr = D3D11CreateDevice(
+                adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                nullptr, 0, D3D11_SDK_VERSION, &device, &featureLevel, nullptr
+            );
+            if (FAILED(hr)) continue;
+
+            interopDevice = openInteropDevice(device.Get());
+            if (interopDevice) {
+                adapterLuid = desc.AdapterLuid;
+                break;
+            }
+            device.Reset();
+        }
+        if (!interopDevice) {
+            log::warn("No DXGI adapter matches the current OpenGL device");
+            return false;
+        }
+        log::info(
+            "Using OpenGL-compatible DXGI adapter LUID {:#x}:{:#x}",
+            (uint32_t)adapterLuid.HighPart, adapterLuid.LowPart
+        );
+
+        ComPtr<ID3D10Multithread> multithread;
+        hr = device->QueryInterface(__uuidof(ID3D10Multithread), (void**)&multithread);
+        if (FAILED(hr)) {
+            log::warn("D3D11 multithread protection is unavailable: {:#x}", (uint32_t)hr);
+            return false;
+        }
+        multithread->SetMultithreadProtected(TRUE);
+
+        device->GetImmediateContext(&deviceContext);
+        if (!deviceContext) return false;
+        hr = device->QueryInterface(__uuidof(ID3D11VideoDevice), (void**)&videoDevice);
+        if (FAILED(hr)) {
+            log::warn("D3D11 video processing is unavailable: {:#x}", (uint32_t)hr);
+            return false;
+        }
+        hr = deviceContext->QueryInterface(__uuidof(ID3D11VideoContext), (void**)&videoContext);
+        if (FAILED(hr)) {
+            log::warn("D3D11 video context is unavailable: {:#x}", (uint32_t)hr);
+            return false;
+        }
+        return true;
+    }
+
+    bool initializeVideoProcessor() {
+        UINT support = 0;
+        HRESULT hr = videoDevice->CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM, &support);
+        if (FAILED(hr) || !(support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT)) {
+            log::warn("D3D11 video processor cannot consume BGRA textures");
+            return false;
+        }
+        hr = videoDevice->CheckVideoProcessorFormat(DXGI_FORMAT_NV12, &support);
+        if (FAILED(hr) || !(support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT)) {
+            log::warn("D3D11 video processor cannot produce NV12 textures");
+            return false;
+        }
+
+        D3D11_VIDEO_PROCESSOR_CONTENT_DESC content{};
+        content.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+        content.InputFrameRate = {(UINT)fps, 1};
+        content.InputWidth = width;
+        content.InputHeight = height;
+        content.OutputFrameRate = {(UINT)fps, 1};
+        content.OutputWidth = width;
+        content.OutputHeight = height;
+        content.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+        hr = videoDevice->CreateVideoProcessorEnumerator(&content, &processorEnumerator);
+        if (FAILED(hr)) return false;
+        hr = videoDevice->CreateVideoProcessor(processorEnumerator.Get(), 0, &processor);
+        if (FAILED(hr)) return false;
+        videoContext->VideoProcessorSetStreamFrameFormat(
+            processor.Get(), 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE
+        );
+        return true;
+    }
+
+    bool initializeCaptureFbos() {
+        if (!gl.load()) {
+            log::warn("OpenGL framebuffer blit entry points are unavailable");
+            return false;
+        }
+
+        GLint previousReadFramebuffer = 0;
+        GLint previousDrawFramebuffer = 0;
+        GLint previousReadBuffer = 0;
+        GLint previousDrawBuffer = 0;
+        GLint previousTexture = 0;
+        glGetIntegerv(kGlReadFramebufferBinding, &previousReadFramebuffer);
+        glGetIntegerv(kGlDrawFramebufferBinding, &previousDrawFramebuffer);
+        glGetIntegerv(GL_READ_BUFFER, &previousReadBuffer);
+        glGetIntegerv(GL_DRAW_BUFFER, &previousDrawBuffer);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture);
+
+        gl.genFramebuffers(1, &captureFramebuffer);
+        gl.bindFramebuffer(kGlFramebuffer, 0);
+        GLint sampleBuffers = 0;
+        glGetIntegerv(kGlSampleBuffers, &sampleBuffers);
+        resolveMultisample = sampleBuffers > 0;
+
+        bool good = captureFramebuffer != 0;
+        if (good && resolveMultisample) {
+            gl.genFramebuffers(1, &resolveFramebuffer);
+            glGenTextures(1, &resolveTexture);
+            glBindTexture(GL_TEXTURE_2D, resolveTexture);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexImage2D(
+                GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0,
+                GL_RGBA, GL_UNSIGNED_BYTE, nullptr
+            );
+            gl.bindFramebuffer(kGlFramebuffer, resolveFramebuffer);
+            gl.framebufferTexture2D(
+                kGlFramebuffer, kGlColorAttachment0, GL_TEXTURE_2D, resolveTexture, 0
+            );
+            good = resolveFramebuffer != 0 &&
+                gl.checkFramebufferStatus(kGlFramebuffer) == kGlFramebufferComplete;
+        }
+
+        gl.bindFramebuffer(kGlReadFramebuffer, (GLuint)previousReadFramebuffer);
+        gl.bindFramebuffer(kGlDrawFramebuffer, (GLuint)previousDrawFramebuffer);
+        glReadBuffer((GLenum)previousReadBuffer);
+        glDrawBuffer((GLenum)previousDrawBuffer);
+        glBindTexture(GL_TEXTURE_2D, (GLuint)previousTexture);
+
+        if (!good) log::warn("Cannot initialize OpenGL frame capture framebuffer");
+        return good;
+    }
+
+    bool initializeSlot(Slot& slot) {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = width;
+        desc.Height = height;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+
+        HRESULT hr = device->CreateTexture2D(&desc, nullptr, &slot.texture);
+        if (FAILED(hr)) return false;
+
+        desc.Format = DXGI_FORMAT_NV12;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+        desc.MiscFlags = 0;
+        hr = device->CreateTexture2D(&desc, nullptr, &slot.encoderTexture);
+        if (FAILED(hr)) return false;
+
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inputDesc{};
+        inputDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        inputDesc.Texture2D.MipSlice = 0;
+        inputDesc.Texture2D.ArraySlice = 0;
+        hr = videoDevice->CreateVideoProcessorInputView(
+            slot.texture.Get(), processorEnumerator.Get(), &inputDesc, &slot.inputView
+        );
+        if (FAILED(hr)) return false;
+
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outputDesc{};
+        outputDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        outputDesc.Texture2D.MipSlice = 0;
+        hr = videoDevice->CreateVideoProcessorOutputView(
+            slot.encoderTexture.Get(), processorEnumerator.Get(), &outputDesc, &slot.outputView
+        );
+        return SUCCEEDED(hr);
+    }
+
     bool initializeInterop() {
+        if (!gl.load()) {
+            log::warn("OpenGL framebuffer blit entry points are unavailable");
+            return false;
+        }
         auto getExtensions = getWglProc<GetExtensionsStringFn>("wglGetExtensionsStringARB");
         auto extensions = getExtensions ? getExtensions(wglGetCurrentDC()) : nullptr;
         if (!hasExtension(extensions, "WGL_NV_DX_interop") ||
@@ -133,38 +415,14 @@ struct MediaFoundationBackend::State {
             return false;
         }
 
-        D3D_FEATURE_LEVEL featureLevel{};
-        auto hr = D3D11CreateDevice(
-            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            nullptr, 0, D3D11_SDK_VERSION, &device, &featureLevel, nullptr
-        );
-        if (FAILED(hr)) {
-            log::warn("Cannot create D3D11 device: {:#x}", (uint32_t)hr);
-            return false;
-        }
-
-        interopDevice = openInteropDevice(device.Get());
-        if (!interopDevice) {
-            log::warn("The active OpenGL driver cannot interoperate with the D3D11 device");
-            return false;
-        }
-
+        if (!initializeDevice() || !initializeVideoProcessor()) return false;
+        GLint previousTexture = 0;
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture);
+        bool good = true;
         for (auto& slot : slots) {
-            D3D11_TEXTURE2D_DESC desc{};
-            desc.Width = width;
-            desc.Height = height;
-            desc.MipLevels = 1;
-            desc.ArraySize = 1;
-            desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-            desc.SampleDesc.Count = 1;
-            desc.Usage = D3D11_USAGE_DEFAULT;
-            desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-            desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
-
-            hr = device->CreateTexture2D(&desc, nullptr, &slot.texture);
-            if (FAILED(hr)) {
-                log::warn("Cannot allocate D3D11 frame texture: {:#x}", (uint32_t)hr);
-                return false;
+            if (!initializeSlot(slot)) {
+                good = false;
+                break;
             }
 
             glGenTextures(1, &slot.glTexture);
@@ -175,11 +433,96 @@ struct MediaFoundationBackend::State {
             );
             if (!slot.interopObject) {
                 log::warn("Cannot register a D3D11 frame texture with OpenGL");
-                return false;
+                good = false;
+                break;
             }
         }
-        glBindTexture(GL_TEXTURE_2D, 0);
-        return true;
+        glBindTexture(GL_TEXTURE_2D, (GLuint)previousTexture);
+        return good && initializeCaptureFbos();
+    }
+
+    GLenum captureFrame(Slot& slot) {
+        GLint previousReadFramebuffer = 0;
+        GLint previousDrawFramebuffer = 0;
+        GLint previousReadBuffer = 0;
+        GLint previousDrawBuffer = 0;
+        GLint previousTexture = 0;
+        glGetIntegerv(kGlReadFramebufferBinding, &previousReadFramebuffer);
+        glGetIntegerv(kGlDrawFramebufferBinding, &previousDrawFramebuffer);
+        glGetIntegerv(GL_READ_BUFFER, &previousReadBuffer);
+        glGetIntegerv(GL_DRAW_BUFFER, &previousDrawBuffer);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture);
+
+        gl.bindFramebuffer(kGlReadFramebuffer, 0);
+        glReadBuffer(kGlBack);
+        if (resolveMultisample) {
+            gl.bindFramebuffer(kGlDrawFramebuffer, resolveFramebuffer);
+            glDrawBuffer(kGlColorAttachment0);
+            gl.blitFramebuffer(
+                0, 0, width, height, 0, 0, width, height,
+                GL_COLOR_BUFFER_BIT, GL_NEAREST
+            );
+            gl.bindFramebuffer(kGlReadFramebuffer, resolveFramebuffer);
+            glReadBuffer(kGlColorAttachment0);
+        }
+
+        gl.bindFramebuffer(kGlDrawFramebuffer, captureFramebuffer);
+        glBindTexture(GL_TEXTURE_2D, slot.glTexture);
+        gl.framebufferTexture2D(
+            kGlDrawFramebuffer, kGlColorAttachment0, GL_TEXTURE_2D, slot.glTexture, 0
+        );
+        bool complete = gl.checkFramebufferStatus(kGlDrawFramebuffer) == kGlFramebufferComplete;
+        if (complete) {
+            glDrawBuffer(kGlColorAttachment0);
+            gl.blitFramebuffer(
+                0, 0, width, height, 0, height, width, 0,
+                GL_COLOR_BUFFER_BIT, GL_NEAREST
+            );
+            glFlush();
+        }
+
+        gl.bindFramebuffer(kGlReadFramebuffer, (GLuint)previousReadFramebuffer);
+        gl.bindFramebuffer(kGlDrawFramebuffer, (GLuint)previousDrawFramebuffer);
+        glReadBuffer((GLenum)previousReadBuffer);
+        glDrawBuffer((GLenum)previousDrawBuffer);
+        glBindTexture(GL_TEXTURE_2D, (GLuint)previousTexture);
+
+        GLenum error = GL_NO_ERROR;
+        for (int i = 0; i < 16; ++i) {
+            GLenum next = glGetError();
+            if (next == GL_NO_ERROR) break;
+            if (error == GL_NO_ERROR) error = next;
+        }
+        if (error != GL_NO_ERROR) return error;
+        return complete ? GL_NO_ERROR : 0x0506;
+    }
+
+    HRESULT convertFrame(Slot& slot) {
+        D3D11_VIDEO_PROCESSOR_STREAM stream{};
+        stream.Enable = TRUE;
+        stream.pInputSurface = slot.inputView.Get();
+        HRESULT hr = videoContext->VideoProcessorBlt(
+            processor.Get(), slot.outputView.Get(), frameNumber++, 1, &stream
+        );
+        if (SUCCEEDED(hr)) deviceContext->Flush();
+        return hr;
+    }
+
+    bool hasHardwareEncoder(GUID inputSubtype, GUID outputSubtype) {
+        MFT_REGISTER_TYPE_INFO inputType{MFMediaType_Video, inputSubtype};
+        MFT_REGISTER_TYPE_INFO outputType{MFMediaType_Video, outputSubtype};
+        IMFActivate** activations = nullptr;
+        UINT32 count = 0;
+        HRESULT hr = MFTEnumEx(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+            &inputType, &outputType, &activations, &count
+        );
+        if (activations) {
+            for (UINT32 i = 0; i < count; ++i) activations[i]->Release();
+        }
+        CoTaskMemFree(activations);
+        return SUCCEEDED(hr) && count > 0;
     }
 
     bool configureWriter(Config const& cfg) {
@@ -205,14 +548,18 @@ struct MediaFoundationBackend::State {
         hr = MFCreateMediaType(&inputType);
         if (FAILED(hr)) return false;
         inputType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        inputType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+        inputType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
         MFSetAttributeSize(inputType.Get(), MF_MT_FRAME_SIZE, width, height);
         MFSetAttributeRatio(inputType.Get(), MF_MT_FRAME_RATE, fps, 1);
         MFSetAttributeRatio(inputType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
         inputType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        if (!hasHardwareEncoder(MFVideoFormat_NV12, videoSubtype)) {
+            log::warn("No hardware Media Foundation encoder supports the requested format");
+            return false;
+        }
         hr = writer->SetInputMediaType(videoStream, inputType.Get(), nullptr);
         if (FAILED(hr)) {
-            log::warn("Media Foundation rejected D3D11 RGB video input: {:#x}", (uint32_t)hr);
+            log::warn("Media Foundation rejected D3D11 NV12 video input: {:#x}", (uint32_t)hr);
             return false;
         }
 
@@ -267,7 +614,13 @@ struct MediaFoundationBackend::State {
         }
         mfStarted = true;
 
-        auto size = CCDirector::get()->getOpenGLView()->getFrameSize();
+        auto director = CCDirector::get();
+        auto view = director ? director->getOpenGLView() : nullptr;
+        if (!view) {
+            log::warn("OpenGL view is unavailable");
+            return false;
+        }
+        auto size = view->getFrameSize();
         width = (int)size.width & ~1;
         height = (int)size.height & ~1;
         fps = std::max(1, cfg.fps);
@@ -291,13 +644,12 @@ struct MediaFoundationBackend::State {
         }
 
         ComPtr<IMFAttributes> attributes;
-        hr = MFCreateAttributes(&attributes, 3);
+        hr = MFCreateAttributes(&attributes, 2);
         if (FAILED(hr)) return false;
         hr = attributes->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
-        if (SUCCEEDED(hr)) hr = attributes->SetUINT32(MF_READWRITE_USE_ONLY_HARDWARE_TRANSFORMS, TRUE);
         if (SUCCEEDED(hr)) hr = attributes->SetUnknown(MF_SINK_WRITER_D3D_MANAGER, deviceManager.Get());
         if (FAILED(hr)) {
-            log::warn("Cannot configure the hardware-only Media Foundation path: {:#x}", (uint32_t)hr);
+            log::warn("Cannot configure the Media Foundation D3D11 path: {:#x}", (uint32_t)hr);
             return false;
         }
 
@@ -364,6 +716,16 @@ struct MediaFoundationBackend::State {
         }
         writing = false;
         writer.Reset();
+        if (gl.deleteFramebuffers) {
+            if (captureFramebuffer) gl.deleteFramebuffers(1, &captureFramebuffer);
+            if (resolveFramebuffer) gl.deleteFramebuffers(1, &resolveFramebuffer);
+        }
+        captureFramebuffer = 0;
+        resolveFramebuffer = 0;
+        if (resolveTexture) {
+            glDeleteTextures(1, &resolveTexture);
+            resolveTexture = 0;
+        }
         for (auto& slot : slots) {
             if (slot.interopObject && unregisterObject && interopDevice) {
                 unregisterObject(interopDevice, slot.interopObject);
@@ -374,7 +736,15 @@ struct MediaFoundationBackend::State {
                 slot.glTexture = 0;
             }
             slot.texture.Reset();
+            slot.inputView.Reset();
+            slot.outputView.Reset();
+            slot.encoderTexture.Reset();
         }
+        processor.Reset();
+        processorEnumerator.Reset();
+        videoContext.Reset();
+        videoDevice.Reset();
+        deviceContext.Reset();
         if (interopDevice && closeInteropDevice) {
             closeInteropDevice(interopDevice);
             interopDevice = nullptr;
@@ -410,48 +780,105 @@ bool MediaFoundationBackend::start(Config const& cfg, std::filesystem::path cons
 void MediaFoundationBackend::submit(int64_t ptsUs) {
     if (!m_state || m_failed) return;
     auto& state = *m_state;
-    auto& slot = state.slots[state.producer];
+    auto view = CCDirector::get() ? CCDirector::get()->getOpenGLView() : nullptr;
+    if (!view) {
+        m_failed = true;
+        log::error("OpenGL view disappeared during Media Foundation recording");
+        return;
+    }
+    auto size = view->getFrameSize();
+    int currentWidth = (int)size.width & ~1;
+    int currentHeight = (int)size.height & ~1;
+    if (currentWidth != state.width || currentHeight != state.height) {
+        state.glErrorStreak = 0;
+        ++m_dropped;
+        if (!state.sizeMismatchLogged) {
+            log::warn("Dropping frames because the window size changed during recording");
+            state.sizeMismatchLogged = true;
+        }
+        return;
+    }
+    state.sizeMismatchLogged = false;
+
+    size_t slotIndex = 0;
+    uint64_t generation = 0;
+    if (!state.slotPool->acquire(slotIndex, generation)) {
+        state.glErrorStreak = 0;
+        ++m_dropped;
+        return;
+    }
+    auto& slot = state.slots[slotIndex];
     if (!state.lockObjects(state.interopDevice, 1, &slot.interopObject)) {
+        state.glErrorStreak = 0;
+        state.slotPool->release(slotIndex, generation);
         ++m_dropped;
         return;
     }
 
-    GLint previousTexture = 0;
-    glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture);
-    glBindTexture(GL_TEXTURE_2D, slot.glTexture);
-    glCopyTexSubImage2D(
-        GL_TEXTURE_2D, 0, 0, 0, 0, 0, state.width, state.height
-    );
-    glFlush();
-    glBindTexture(GL_TEXTURE_2D, (GLuint)previousTexture);
+    GLenum glError = state.captureFrame(slot);
     if (!state.unlockObjects(state.interopDevice, 1, &slot.interopObject)) {
+        state.slotPool->release(slotIndex, generation);
         log::error("Cannot unlock OpenGL/D3D11 frame texture");
+        m_failed = true;
+        return;
+    }
+    if (glError != GL_NO_ERROR) {
+        state.slotPool->release(slotIndex, generation);
+        ++m_dropped;
+        ++state.glErrorStreak;
+        if (!state.glErrorLogged) {
+            log::warn("OpenGL frame capture failed with error {:#x}", glError);
+            state.glErrorLogged = true;
+        }
+        if (state.glErrorStreak >= 30) {
+            log::error("OpenGL frame capture failed 30 consecutive times");
+            m_failed = true;
+        }
+        return;
+    }
+    state.glErrorStreak = 0;
+
+    HRESULT hr = state.convertFrame(slot);
+    if (FAILED(hr)) {
+        state.slotPool->release(slotIndex, generation);
+        log::error("D3D11 video processor failed: {:#x}", (uint32_t)hr);
         m_failed = true;
         return;
     }
 
     ComPtr<IMFMediaBuffer> buffer;
-    ComPtr<IMFSample> sample;
-    HRESULT hr = MFCreateDXGISurfaceBuffer(
-        __uuidof(ID3D11Texture2D), slot.texture.Get(), 0, FALSE, &buffer
+    ComPtr<IMFTrackedSample> sample;
+    hr = MFCreateDXGISurfaceBuffer(
+        __uuidof(ID3D11Texture2D), slot.encoderTexture.Get(), 0, FALSE, &buffer
     );
-    if (SUCCEEDED(hr)) hr = MFCreateSample(&sample);
+    if (SUCCEEDED(hr)) hr = MFCreateTrackedSample(&sample);
     if (SUCCEEDED(hr)) hr = sample->AddBuffer(buffer.Get());
     if (SUCCEEDED(hr)) hr = sample->SetSampleTime(ptsUs * 10);
     if (SUCCEEDED(hr)) hr = sample->SetSampleDuration(10'000'000LL / state.fps);
+    SlotReleaser* releaser = nullptr;
+    if (SUCCEEDED(hr)) {
+        auto pool = state.slotPool;
+        releaser = new SlotReleaser([pool, slotIndex, generation] {
+            pool->release(slotIndex, generation);
+        });
+        hr = sample->SetAllocator(releaser, nullptr);
+        releaser->Release();
+    }
     if (SUCCEEDED(hr)) {
         std::lock_guard lock(state.writerMutex);
-        hr = state.writer->WriteSample(state.videoStream, sample.Get());
+        hr = state.writer->WriteSample(
+            state.videoStream, static_cast<IMFSample*>(sample.Get())
+        );
         if (SUCCEEDED(hr) && state.audio) {
             if (!state.writeAudio()) hr = E_FAIL;
         }
     }
     if (FAILED(hr)) {
+        state.slotPool->release(slotIndex, generation);
         log::error("Media Foundation frame submission failed: {:#x}", (uint32_t)hr);
         m_failed = true;
         return;
     }
-    state.producer = (state.producer + 1) % kSlots;
 }
 
 void MediaFoundationBackend::stop(int64_t) {
