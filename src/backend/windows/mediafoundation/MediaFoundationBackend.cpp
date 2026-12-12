@@ -25,7 +25,9 @@ using namespace geode::prelude;
 namespace rec {
 
 namespace {
-    constexpr size_t kSlots = 3;
+    constexpr size_t kMinSlots = 3;
+    constexpr size_t kMaxSlots = 8;
+    constexpr size_t kSlotBudgetBytes = 256ull * 1024 * 1024;
     constexpr size_t kAudioChunk = 1024;
     constexpr GLenum kGlFramebuffer = 0x8D40;
     constexpr GLenum kGlReadFramebuffer = 0x8CA8;
@@ -78,17 +80,18 @@ namespace {
 
     struct SlotPool {
         std::mutex mutex;
-        std::array<bool, kSlots> busy{};
-        std::array<uint64_t, kSlots> generations{};
+        std::array<bool, kMaxSlots> busy{};
+        std::array<uint64_t, kMaxSlots> generations{};
+        size_t count = kMinSlots;
         size_t producer = 0;
 
         bool acquire(size_t& index, uint64_t& generation) {
             std::lock_guard lock(mutex);
-            for (size_t n = 0; n < kSlots; ++n) {
-                size_t candidate = (producer + n) % kSlots;
+            for (size_t n = 0; n < count; ++n) {
+                size_t candidate = (producer + n) % count;
                 if (!busy[candidate]) {
                     busy[candidate] = true;
-                    producer = (candidate + 1) % kSlots;
+                    producer = (candidate + 1) % count;
                     index = candidate;
                     generation = ++generations[candidate];
                     return true;
@@ -158,9 +161,20 @@ namespace {
 }
 
 struct MediaFoundationBackend::State {
+    struct StageTime {
+        int64_t total = 0;
+        int64_t worst = 0;
+
+        void add(int64_t ticks) {
+            total += ticks;
+            worst = std::max(worst, ticks);
+        }
+    };
+
     struct Slot {
         ComPtr<ID3D11Texture2D> texture;
         ComPtr<ID3D11Texture2D> encoderTexture;
+        ComPtr<IMFMediaBuffer> encoderBuffer;
         ComPtr<ID3D11VideoProcessorInputView> inputView;
         ComPtr<ID3D11VideoProcessorOutputView> outputView;
         HANDLE interopObject = nullptr;
@@ -184,7 +198,13 @@ struct MediaFoundationBackend::State {
     UnregisterInteropObjectFn unregisterObject = nullptr;
     LockInteropObjectsFn lockObjects = nullptr;
     UnlockInteropObjectsFn unlockObjects = nullptr;
-    std::array<Slot, kSlots> slots;
+    std::array<Slot, kMaxSlots> slots;
+    size_t slotCount = kMinSlots;
+    StageTime glStage;
+    StageTime convertStage;
+    StageTime writeStage;
+    unsigned timedFrames = 0;
+    int64_t frequency = 1;
     UINT32 resetToken = 0;
     DWORD videoStream = 0;
     DWORD audioStream = 0;
@@ -207,6 +227,30 @@ struct MediaFoundationBackend::State {
     GLuint resolveTexture = 0;
     LUID adapterLuid{};
     std::mutex writerMutex;
+
+    static int64_t ticks() {
+        LARGE_INTEGER value;
+        QueryPerformanceCounter(&value);
+        return value.QuadPart;
+    }
+
+    int64_t micros(int64_t value) const {
+        return value * 1'000'000 / frequency;
+    }
+
+    void finishFrame(uint64_t dropped) {
+        if (++timedFrames < 300) return;
+        log::debug(
+            "Frame timing over {} frames (avg/max us): capture {}/{}, convert {}/{}, write {}/{}, dropped {}",
+            timedFrames,
+            micros(glStage.total / timedFrames), micros(glStage.worst),
+            micros(convertStage.total / timedFrames), micros(convertStage.worst),
+            micros(writeStage.total / timedFrames), micros(writeStage.worst),
+            dropped
+        );
+        glStage = convertStage = writeStage = StageTime{};
+        timedFrames = 0;
+    }
 
     bool initializeDevice() {
         ComPtr<IDXGIFactory1> factory;
@@ -404,6 +448,14 @@ struct MediaFoundationBackend::State {
         }
         if (FAILED(hr)) return false;
 
+        UINT32 length = 0;
+        hr = MFCreateDXGISurfaceBuffer(
+            __uuidof(ID3D11Texture2D), slot.encoderTexture.Get(), 0, FALSE, &slot.encoderBuffer
+        );
+        if (SUCCEEDED(hr)) hr = MFCalculateImageSize(MFVideoFormat_NV12, width, height, &length);
+        if (SUCCEEDED(hr)) hr = slot.encoderBuffer->SetCurrentLength(length);
+        if (FAILED(hr)) return false;
+
         D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inputDesc{};
         inputDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
         inputDesc.Texture2D.MipSlice = 0;
@@ -450,8 +502,12 @@ struct MediaFoundationBackend::State {
         if (!initializeDevice() || !initializeVideoProcessor()) return false;
         GLint previousTexture = 0;
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture);
+        size_t frameBytes = (size_t)width * height * 4 + (size_t)width * height * 3 / 2;
+        slotCount = std::clamp(kSlotBudgetBytes / frameBytes, kMinSlots, kMaxSlots);
+        slotPool->count = slotCount;
         bool good = true;
-        for (auto& slot : slots) {
+        for (size_t index = 0; index < slotCount; ++index) {
+            auto& slot = slots[index];
             if (!initializeSlot(slot)) {
                 good = false;
                 break;
@@ -477,13 +533,8 @@ struct MediaFoundationBackend::State {
         GLint previousReadFramebuffer = 0;
         GLint previousDrawFramebuffer = 0;
         GLint previousReadBuffer = 0;
-        GLint previousDrawBuffer = 0;
-        GLint previousTexture = 0;
         glGetIntegerv(kGlReadFramebufferBinding, &previousReadFramebuffer);
         glGetIntegerv(kGlDrawFramebufferBinding, &previousDrawFramebuffer);
-        glGetIntegerv(GL_READ_BUFFER, &previousReadBuffer);
-        glGetIntegerv(GL_DRAW_BUFFER, &previousDrawBuffer);
-        glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture);
         GLboolean scissor = glIsEnabled(GL_SCISSOR_TEST);
         GLboolean colorMask[4];
         GLfloat clearColor[4];
@@ -494,26 +545,23 @@ struct MediaFoundationBackend::State {
         while (glGetError() != GL_NO_ERROR) {}
 
         gl.bindFramebuffer(kGlReadFramebuffer, 0);
+        glGetIntegerv(GL_READ_BUFFER, &previousReadBuffer);
         glReadBuffer(kGlBack);
         if (resolveMultisample) {
             gl.bindFramebuffer(kGlDrawFramebuffer, resolveFramebuffer);
-            glDrawBuffer(kGlColorAttachment0);
             gl.blitFramebuffer(
                 0, 0, width, height, 0, 0, width, height,
                 GL_COLOR_BUFFER_BIT, GL_NEAREST
             );
             gl.bindFramebuffer(kGlReadFramebuffer, resolveFramebuffer);
-            glReadBuffer(kGlColorAttachment0);
         }
 
         gl.bindFramebuffer(kGlDrawFramebuffer, captureFramebuffer);
-        glBindTexture(GL_TEXTURE_2D, slot.glTexture);
         gl.framebufferTexture2D(
             kGlDrawFramebuffer, kGlColorAttachment0, GL_TEXTURE_2D, slot.glTexture, 0
         );
         bool complete = gl.checkFramebufferStatus(kGlDrawFramebuffer) == kGlFramebufferComplete;
         if (complete) {
-            glDrawBuffer(kGlColorAttachment0);
             gl.blitFramebuffer(
                 0, 0, width, height, 0, height, width, 0,
                 GL_COLOR_BUFFER_BIT, GL_NEAREST
@@ -528,11 +576,10 @@ struct MediaFoundationBackend::State {
         glClearColor(clearColor[0], clearColor[1], clearColor[2], clearColor[3]);
         if (scissor) glEnable(GL_SCISSOR_TEST);
 
+        gl.bindFramebuffer(kGlReadFramebuffer, 0);
+        glReadBuffer((GLenum)previousReadBuffer);
         gl.bindFramebuffer(kGlReadFramebuffer, (GLuint)previousReadFramebuffer);
         gl.bindFramebuffer(kGlDrawFramebuffer, (GLuint)previousDrawFramebuffer);
-        glReadBuffer((GLenum)previousReadBuffer);
-        glDrawBuffer((GLenum)previousDrawBuffer);
-        glBindTexture(GL_TEXTURE_2D, (GLuint)previousTexture);
 
         GLenum error = GL_NO_ERROR;
         for (int i = 0; i < 16; ++i) {
@@ -658,6 +705,10 @@ struct MediaFoundationBackend::State {
     }
 
     bool initialize(Config const& cfg, std::filesystem::path const& file) {
+        LARGE_INTEGER counterFrequency;
+        QueryPerformanceFrequency(&counterFrequency);
+        frequency = std::max<int64_t>(1, counterFrequency.QuadPart);
+
         auto cohr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         comInitialized = SUCCEEDED(cohr);
 
@@ -726,7 +777,7 @@ struct MediaFoundationBackend::State {
 
     bool writeAudio() {
         auto& capture = AudioCapture::get();
-        std::array<float, kAudioChunk * AudioCapture::kChannels> pcm{};
+        std::array<float, kAudioChunk * AudioCapture::kChannels> pcm;
         while (true) {
             size_t frames = capture.read(pcm.data(), kAudioChunk);
             if (frames == 0) return true;
@@ -793,6 +844,7 @@ struct MediaFoundationBackend::State {
             slot.texture.Reset();
             slot.inputView.Reset();
             slot.outputView.Reset();
+            slot.encoderBuffer.Reset();
             slot.encoderTexture.Reset();
         }
         processor.Reset();
@@ -863,6 +915,7 @@ void MediaFoundationBackend::submit(int64_t ptsUs) {
         return;
     }
     auto& slot = state.slots[slotIndex];
+    int64_t frameStart = State::ticks();
     if (!state.lockObjects(state.interopDevice, 1, &slot.interopObject)) {
         state.glErrorStreak = 0;
         state.slotPool->release(slotIndex, generation);
@@ -892,8 +945,12 @@ void MediaFoundationBackend::submit(int64_t ptsUs) {
         return;
     }
     state.glErrorStreak = 0;
+    int64_t captured = State::ticks();
+    state.glStage.add(captured - frameStart);
 
     HRESULT hr = state.convertFrame(slot);
+    int64_t converted = State::ticks();
+    state.convertStage.add(converted - captured);
     if (FAILED(hr)) {
         state.slotPool->release(slotIndex, generation);
         log::error("D3D11 video processor failed: {:#x}", (uint32_t)hr);
@@ -901,33 +958,17 @@ void MediaFoundationBackend::submit(int64_t ptsUs) {
         return;
     }
 
-    ComPtr<IMFMediaBuffer> buffer;
     ComPtr<IMFTrackedSample> tracked;
     ComPtr<IMFSample> sample;
-    UINT32 length = 0;
-    char const* step = "MFCreateDXGISurfaceBuffer";
-    hr = MFCreateDXGISurfaceBuffer(
-        __uuidof(ID3D11Texture2D), slot.encoderTexture.Get(), 0, FALSE, &buffer
-    );
-    if (SUCCEEDED(hr)) {
-        step = "MFCalculateImageSize";
-        hr = MFCalculateImageSize(MFVideoFormat_NV12, state.width, state.height, &length);
-    }
-    if (SUCCEEDED(hr)) {
-        step = "SetCurrentLength";
-        hr = buffer->SetCurrentLength(length);
-    }
-    if (SUCCEEDED(hr)) {
-        step = "MFCreateTrackedSample";
-        hr = MFCreateTrackedSample(&tracked);
-    }
+    char const* step = "MFCreateTrackedSample";
+    hr = MFCreateTrackedSample(&tracked);
     if (SUCCEEDED(hr)) {
         step = "QueryInterface(IMFSample)";
         hr = tracked->QueryInterface(__uuidof(IMFSample), (void**)&sample);
     }
     if (SUCCEEDED(hr)) {
         step = "AddBuffer";
-        hr = sample->AddBuffer(buffer.Get());
+        hr = sample->AddBuffer(slot.encoderBuffer.Get());
     }
     if (SUCCEEDED(hr)) {
         step = "SetSampleTime";
@@ -961,6 +1002,8 @@ void MediaFoundationBackend::submit(int64_t ptsUs) {
         m_failed = true;
         return;
     }
+    state.writeStage.add(State::ticks() - converted);
+    state.finishFrame(m_dropped);
 }
 
 void MediaFoundationBackend::stop(int64_t) {
