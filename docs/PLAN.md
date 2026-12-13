@@ -61,10 +61,10 @@ Frames are captured just before `CCEGLView::swapBuffers` presents them. Veloce f
 The frame stays on the GPU throughout:
 
 1. The back buffer is copied into a Direct3D 11 texture shared with OpenGL (`WGL_NV_DX_interop2`).
-2. The Direct3D video processor converts it to NV12.
-3. A Media Foundation sink writer encodes it with a hardware encoder and writes the MP4.
+2. The Direct3D video processor converts it into an NV12 texture from a Media Foundation sample allocator pool. A texture returns to the pool only after every reference to its sample has been released.
+3. Once a D3D11 event query reports that the conversion has finished, the frame is passed to a Media Foundation sink writer, which encodes it with a hardware encoder and writes the MP4.
 
-Frames are dropped while the window size differs from the size at the start of the recording.
+Frames are dropped while the window size differs from the size at the start of the recording, or while every pooled texture is in use.
 
 ### FFmpeg (fallback)
 

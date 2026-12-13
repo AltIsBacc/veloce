@@ -1,5 +1,4 @@
 #include "MediaFoundationBackend.hpp"
-#include "SlotBuffer.hpp"
 #include "../../../core/AudioCapture.hpp"
 #include "../../../core/TaskQueue.hpp"
 #include <Geode/Geode.hpp>
@@ -20,8 +19,10 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <utility>
 
 using namespace geode::prelude;
@@ -29,10 +30,12 @@ using namespace geode::prelude;
 namespace rec {
 
 namespace {
-    constexpr size_t kMinSlots = 3;
-    constexpr size_t kInitialSlots = 8;
-    constexpr size_t kMaxSlots = 32;
-    constexpr size_t kSlotBudgetBytes = 256ull * 1024 * 1024;
+    constexpr size_t kMaxPending = 2;
+    constexpr size_t kSlots = kMaxPending + 1;
+    constexpr size_t kMinPooledFrames = 8;
+    constexpr size_t kMaxPooledFrames = 32;
+    constexpr size_t kPoolBudgetBytes = 256ull * 1024 * 1024;
+    constexpr int64_t kGpuWaitUs = 200'000;
     constexpr size_t kAudioChunk = 1024;
     constexpr size_t kMaxClosing = 2;
     constexpr GLenum kGlFramebuffer = 0x8D40;
@@ -88,34 +91,6 @@ namespace {
             blitFramebuffer = getWglProc<BlitFramebufferFn>("glBlitFramebuffer");
             return genFramebuffers && deleteFramebuffers && bindFramebuffer &&
                 framebufferTexture2D && checkFramebufferStatus && blitFramebuffer;
-        }
-    };
-
-    struct SlotPool {
-        std::mutex mutex;
-        std::array<bool, kMaxSlots> busy{};
-        std::array<uint64_t, kMaxSlots> generations{};
-        size_t count = 0;
-        size_t producer = 0;
-
-        bool acquire(size_t& index, uint64_t& generation) {
-            std::lock_guard lock(mutex);
-            for (size_t n = 0; n < count; ++n) {
-                size_t candidate = (producer + n) % count;
-                if (!busy[candidate]) {
-                    busy[candidate] = true;
-                    producer = (candidate + 1) % count;
-                    index = candidate;
-                    generation = ++generations[candidate];
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        void release(size_t index, uint64_t generation) {
-            std::lock_guard lock(mutex);
-            if (generations[index] == generation) busy[index] = false;
         }
     };
 
@@ -196,9 +171,9 @@ struct MediaFoundationBackend::State {
 
     struct Slot {
         ComPtr<ID3D11Texture2D> texture;
-        ComPtr<ID3D11Texture2D> encoderTexture;
         ComPtr<ID3D11VideoProcessorInputView> inputView;
-        ComPtr<ID3D11VideoProcessorOutputView> outputView;
+        ComPtr<ID3D11Query> converted;
+        ComPtr<IMFSample> sample;
         HANDLE interopObject = nullptr;
         GLuint glTexture = 0;
     };
@@ -218,7 +193,6 @@ struct MediaFoundationBackend::State {
     bool rolling = false;
     Config config;
     GLFunctions gl;
-    std::shared_ptr<SlotPool> slotPool = std::make_shared<SlotPool>();
     HANDLE interopDevice = nullptr;
     OpenInteropDeviceFn openInteropDevice = nullptr;
     CloseInteropDeviceFn closeInteropDevice = nullptr;
@@ -226,9 +200,14 @@ struct MediaFoundationBackend::State {
     UnregisterInteropObjectFn unregisterObject = nullptr;
     LockInteropObjectsFn lockObjects = nullptr;
     UnlockInteropObjectsFn unlockObjects = nullptr;
-    std::array<Slot, kMaxSlots> slots;
-    size_t slotLimit = kMinSlots;
-    bool poolExhaustedLogged = false;
+    std::array<Slot, kSlots> slots;
+    size_t nextSlot = 0;
+    size_t pendingFrames = 0;
+    ComPtr<IMFVideoSampleAllocatorEx> frameAllocator;
+    std::map<std::pair<ID3D11Texture2D*, UINT>, ComPtr<ID3D11VideoProcessorOutputView>> outputViews;
+    DWORD maxPooledFrames = kMinPooledFrames;
+    bool poolEmptyLogged = false;
+    std::atomic<uint64_t>* dropped = nullptr;
     StageTime glStage;
     StageTime convertStage;
     StageTime writeStage;
@@ -466,19 +445,6 @@ struct MediaFoundationBackend::State {
         HRESULT hr = device->CreateTexture2D(&desc, nullptr, &slot.texture);
         if (FAILED(hr)) return false;
 
-        desc.Format = DXGI_FORMAT_NV12;
-        desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-        desc.MiscFlags = 0;
-        hr = device->CreateTexture2D(&desc, nullptr, &slot.encoderTexture);
-        if (FAILED(hr)) {
-            desc.BindFlags = D3D11_BIND_RENDER_TARGET;
-            hr = device->CreateTexture2D(&desc, nullptr, &slot.encoderTexture);
-        }
-        if (FAILED(hr)) return false;
-
-        hr = MFCalculateImageSize(MFVideoFormat_NV12, width, height, &frameLength);
-        if (FAILED(hr)) return false;
-
         D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inputDesc{};
         inputDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
         inputDesc.Texture2D.MipSlice = 0;
@@ -488,12 +454,83 @@ struct MediaFoundationBackend::State {
         );
         if (FAILED(hr)) return false;
 
-        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outputDesc{};
-        outputDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-        outputDesc.Texture2D.MipSlice = 0;
-        hr = videoDevice->CreateVideoProcessorOutputView(
-            slot.encoderTexture.Get(), processorEnumerator.Get(), &outputDesc, &slot.outputView
-        );
+        D3D11_QUERY_DESC queryDesc{};
+        queryDesc.Query = D3D11_QUERY_EVENT;
+        return SUCCEEDED(device->CreateQuery(&queryDesc, &slot.converted));
+    }
+
+    HRESULT createInputType(ComPtr<IMFMediaType>& type) {
+        HRESULT hr = MFCreateMediaType(&type);
+        if (FAILED(hr)) return hr;
+        type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+        MFSetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, width, height);
+        MFSetAttributeRatio(type.Get(), MF_MT_FRAME_RATE, fps, 1);
+        MFSetAttributeRatio(type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+        type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+        setColorInfo(type.Get());
+        return S_OK;
+    }
+
+    HRESULT createFrameAllocator(UINT bindFlags) {
+        ComPtr<IMFAttributes> attributes;
+        ComPtr<IMFMediaType> type;
+        HRESULT hr = MFCreateVideoSampleAllocatorEx(__uuidof(IMFVideoSampleAllocatorEx), (void**)&frameAllocator);
+        if (SUCCEEDED(hr)) hr = frameAllocator->SetDirectXManager(deviceManager.Get());
+        if (SUCCEEDED(hr)) hr = MFCreateAttributes(&attributes, 2);
+        if (SUCCEEDED(hr)) hr = attributes->SetUINT32(MF_SA_D3D11_USAGE, D3D11_USAGE_DEFAULT);
+        if (SUCCEEDED(hr)) hr = attributes->SetUINT32(MF_SA_D3D11_BINDFLAGS, bindFlags);
+        if (SUCCEEDED(hr)) hr = createInputType(type);
+        if (SUCCEEDED(hr)) {
+            hr = frameAllocator->InitializeSampleAllocatorEx(
+                kMinPooledFrames, maxPooledFrames, attributes.Get(), type.Get()
+            );
+        }
+        return hr;
+    }
+
+    HRESULT prepareFrame(IMFSample* sample, ID3D11VideoProcessorOutputView*& view) {
+        ComPtr<IMFMediaBuffer> buffer;
+        ComPtr<IMFDXGIBuffer> surface;
+        ComPtr<ID3D11Texture2D> texture;
+        UINT subresource = 0;
+        HRESULT hr = sample->GetBufferByIndex(0, &buffer);
+        if (SUCCEEDED(hr)) hr = buffer->SetCurrentLength(frameLength);
+        if (SUCCEEDED(hr)) hr = buffer->QueryInterface(__uuidof(IMFDXGIBuffer), (void**)&surface);
+        if (SUCCEEDED(hr)) hr = surface->GetResource(__uuidof(ID3D11Texture2D), (void**)&texture);
+        if (SUCCEEDED(hr)) hr = surface->GetSubresourceIndex(&subresource);
+        if (FAILED(hr)) return hr;
+
+        auto& cached = outputViews[{texture.Get(), subresource}];
+        if (!cached) {
+            D3D11_TEXTURE2D_DESC textureDesc{};
+            texture->GetDesc(&textureDesc);
+            D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outputDesc{};
+            if (textureDesc.ArraySize > 1) {
+                outputDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2DARRAY;
+                outputDesc.Texture2DArray.FirstArraySlice = subresource;
+                outputDesc.Texture2DArray.ArraySize = 1;
+            } else {
+                outputDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+            }
+            hr = videoDevice->CreateVideoProcessorOutputView(
+                texture.Get(), processorEnumerator.Get(), &outputDesc, &cached
+            );
+        }
+        view = cached.Get();
+        return hr;
+    }
+
+    bool initializeFramePool() {
+        if (FAILED(MFCalculateImageSize(MFVideoFormat_NV12, width, height, &frameLength))) return false;
+        maxPooledFrames = (DWORD)std::clamp<size_t>(kPoolBudgetBytes / frameLength, kMinPooledFrames, kMaxPooledFrames);
+        HRESULT hr = createFrameAllocator(D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
+        if (FAILED(hr)) hr = createFrameAllocator(D3D11_BIND_RENDER_TARGET);
+        ComPtr<IMFSample> sample;
+        ID3D11VideoProcessorOutputView* view = nullptr;
+        if (SUCCEEDED(hr)) hr = frameAllocator->AllocateSample(&sample);
+        if (SUCCEEDED(hr)) hr = prepareFrame(sample.Get(), view);
+        if (FAILED(hr)) log::warn("Cannot create the encoder texture pool: {:#x}", (uint32_t)hr);
         return SUCCEEDED(hr);
     }
 
@@ -525,16 +562,12 @@ struct MediaFoundationBackend::State {
         if (!initializeDevice() || !initializeVideoProcessor()) return false;
         GLint previousTexture = 0;
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture);
-        size_t frameBytes = (size_t)width * height * 4 + (size_t)width * height * 3 / 2;
-        slotLimit = std::clamp(kSlotBudgetBytes / frameBytes, kMinSlots, kMaxSlots);
-        size_t initialSlots = std::min(slotLimit, kInitialSlots);
         bool good = true;
-        for (size_t index = 0; index < initialSlots; ++index) {
-            if (!createSlot(slots[index])) {
+        for (auto& slot : slots) {
+            if (!createSlot(slot)) {
                 good = false;
                 break;
             }
-            slotPool->count = index + 1;
         }
         glBindTexture(GL_TEXTURE_2D, (GLuint)previousTexture);
         return good && initializeCaptureFbos();
@@ -553,25 +586,6 @@ struct MediaFoundationBackend::State {
             log::warn("Cannot register a D3D11 frame texture with OpenGL");
             return false;
         }
-        return true;
-    }
-
-    bool growSlotPool() {
-        size_t index = slotPool->count;
-        if (index >= slotLimit) return false;
-
-        GLint previousTexture = 0;
-        glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture);
-        bool good = createSlot(slots[index]);
-        glBindTexture(GL_TEXTURE_2D, (GLuint)previousTexture);
-        if (!good) {
-            slotLimit = index;
-            return false;
-        }
-
-        std::lock_guard lock(slotPool->mutex);
-        slotPool->count = index + 1;
-        log::debug("Encoder is holding every frame slot, growing the pool to {}", slotPool->count);
         return true;
     }
 
@@ -637,15 +651,51 @@ struct MediaFoundationBackend::State {
         return complete ? GL_NO_ERROR : 0x0506;
     }
 
-    HRESULT convertFrame(Slot& slot) {
+    HRESULT convertFrame(Slot& slot, ID3D11VideoProcessorOutputView* output) {
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE;
         stream.pInputSurface = slot.inputView.Get();
         HRESULT hr = videoContext->VideoProcessorBlt(
-            processor.Get(), slot.outputView.Get(), frameNumber++, 1, &stream
+            processor.Get(), output, frameNumber++, 1, &stream
         );
-        if (SUCCEEDED(hr)) deviceContext->Flush();
+        if (SUCCEEDED(hr)) {
+            deviceContext->End(slot.converted.Get());
+            deviceContext->Flush();
+        }
         return hr;
+    }
+
+    bool handOff(size_t maxPending) {
+        while (pendingFrames > 0) {
+            auto& slot = slots[(nextSlot + kSlots - pendingFrames) % kSlots];
+            bool block = pendingFrames > maxPending;
+            int64_t waitStart = ticks();
+            BOOL done = FALSE;
+            HRESULT hr;
+            while ((hr = deviceContext->GetData(slot.converted.Get(), &done, sizeof(done), 0)) == S_FALSE) {
+                if (!block) return true;
+                if (micros(ticks() - waitStart) > kGpuWaitUs) break;
+                std::this_thread::yield();
+            }
+            if (FAILED(hr)) {
+                log::error("Cannot query the D3D11 frame conversion: {:#x}", (uint32_t)hr);
+                return false;
+            }
+            if (hr == S_OK) {
+                std::lock_guard lock(writerMutex);
+                hr = current->writer->WriteSample(current->videoStream, slot.sample.Get());
+                if (FAILED(hr)) {
+                    log::error("Media Foundation frame submission failed in WriteSample: {:#x}", (uint32_t)hr);
+                    return false;
+                }
+            } else {
+                ++*dropped;
+                log::warn("Dropping a frame because the GPU did not finish converting it in time");
+            }
+            slot.sample.Reset();
+            --pendingFrames;
+        }
+        return true;
     }
 
     bool hasHardwareEncoder(GUID inputSubtype, GUID outputSubtype) {
@@ -712,15 +762,8 @@ struct MediaFoundationBackend::State {
             return false;
         }
 
-        hr = MFCreateMediaType(&inputType);
+        hr = createInputType(inputType);
         if (FAILED(hr)) return false;
-        inputType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        inputType->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
-        MFSetAttributeSize(inputType.Get(), MF_MT_FRAME_SIZE, width, height);
-        MFSetAttributeRatio(inputType.Get(), MF_MT_FRAME_RATE, fps, 1);
-        MFSetAttributeRatio(inputType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-        inputType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        setColorInfo(inputType.Get());
         if (!hasHardwareEncoder(MFVideoFormat_NV12, videoSubtype)) {
             log::warn("No hardware Media Foundation encoder supports the requested format");
             return false;
@@ -842,6 +885,7 @@ struct MediaFoundationBackend::State {
     bool advance(int64_t ptsUs) {
         if (upcomingFailed) return false;
         if (!upcomingReady) return true;
+        if (!handOff(0)) return false;
         std::unique_ptr<Segment> fresh;
         {
             std::lock_guard lock(upcomingMutex);
@@ -900,6 +944,7 @@ struct MediaFoundationBackend::State {
             log::warn("Cannot bind D3D11 device to Media Foundation: {:#x}", (uint32_t)hr);
             return false;
         }
+        if (!initializeFramePool()) return false;
 
         current = createSegment(file);
         return current != nullptr;
@@ -954,6 +999,7 @@ struct MediaFoundationBackend::State {
         }
         closer.drain();
         if (current && finalize) {
+            handOff(0);
             std::lock_guard lock(writerMutex);
             if (audio && !writeAudio(*current)) {
                 log::error("Media Foundation audio drain failed");
@@ -982,9 +1028,12 @@ struct MediaFoundationBackend::State {
             }
             slot.texture.Reset();
             slot.inputView.Reset();
-            slot.outputView.Reset();
-            slot.encoderTexture.Reset();
+            slot.converted.Reset();
+            slot.sample.Reset();
         }
+        outputViews.clear();
+        if (frameAllocator) frameAllocator->UninitializeSampleAllocator();
+        frameAllocator.Reset();
         processor.Reset();
         processorEnumerator.Reset();
         videoContext.Reset();
@@ -1017,6 +1066,7 @@ bool MediaFoundationBackend::start(Config const& cfg, std::filesystem::path cons
     m_failed = false;
     m_dropped = 0;
     m_state = std::make_unique<State>();
+    m_state->dropped = &m_dropped;
     if (m_state->initialize(cfg, outFile)) return true;
     release(false);
     return false;
@@ -1038,6 +1088,12 @@ void MediaFoundationBackend::submit(int64_t ptsUs) {
         log::error("Cannot prepare the next Media Foundation recording segment");
         return;
     }
+    int64_t handOffStart = State::ticks();
+    if (!state.handOff(kMaxPending)) {
+        m_failed = true;
+        return;
+    }
+    int64_t handOffTime = State::ticks() - handOffStart;
 
     auto view = CCDirector::get() ? CCDirector::get()->getOpenGLView() : nullptr;
     if (!view) {
@@ -1059,37 +1115,42 @@ void MediaFoundationBackend::submit(int64_t ptsUs) {
     }
     state.sizeMismatchLogged = false;
 
-    size_t slotIndex = 0;
-    uint64_t generation = 0;
-    bool acquired = state.slotPool->acquire(slotIndex, generation);
-    if (!acquired && state.growSlotPool()) acquired = state.slotPool->acquire(slotIndex, generation);
-    if (!acquired) {
+    auto& slot = state.slots[state.nextSlot];
+    ID3D11VideoProcessorOutputView* outputView = nullptr;
+    HRESULT hr = state.frameAllocator->AllocateSample(&slot.sample);
+    if (hr == MF_E_SAMPLEALLOCATOR_EMPTY) {
         state.glErrorStreak = 0;
         ++m_dropped;
-        if (!state.poolExhaustedLogged) {
-            log::warn("Dropping frames because the encoder is holding all {} frame slots", state.slotPool->count);
-            state.poolExhaustedLogged = true;
+        if (!state.poolEmptyLogged) {
+            log::warn("Dropping frames because the encoder is holding all {} pooled frames", state.maxPooledFrames);
+            state.poolEmptyLogged = true;
         }
         return;
     }
-    auto& slot = state.slots[slotIndex];
+    if (SUCCEEDED(hr)) hr = state.prepareFrame(slot.sample.Get(), outputView);
+    if (FAILED(hr)) {
+        log::error("Cannot get an encoder frame from the pool: {:#x}", (uint32_t)hr);
+        m_failed = true;
+        return;
+    }
+    state.poolEmptyLogged = false;
+
     int64_t frameStart = State::ticks();
     if (!state.lockObjects(state.interopDevice, 1, &slot.interopObject)) {
         state.glErrorStreak = 0;
-        state.slotPool->release(slotIndex, generation);
+        slot.sample.Reset();
         ++m_dropped;
         return;
     }
 
     GLenum glError = state.captureFrame(slot);
     if (!state.unlockObjects(state.interopDevice, 1, &slot.interopObject)) {
-        state.slotPool->release(slotIndex, generation);
         log::error("Cannot unlock OpenGL/D3D11 frame texture");
         m_failed = true;
         return;
     }
     if (glError != GL_NO_ERROR) {
-        state.slotPool->release(slotIndex, generation);
+        slot.sample.Reset();
         ++m_dropped;
         ++state.glErrorStreak;
         if (!state.glErrorLogged) {
@@ -1106,62 +1167,29 @@ void MediaFoundationBackend::submit(int64_t ptsUs) {
     int64_t captured = State::ticks();
     state.glStage.add(captured - frameStart);
 
-    HRESULT hr = state.convertFrame(slot);
+    hr = state.convertFrame(slot, outputView);
     int64_t converted = State::ticks();
     state.convertStage.add(converted - captured);
     if (FAILED(hr)) {
-        state.slotPool->release(slotIndex, generation);
         log::error("D3D11 video processor failed: {:#x}", (uint32_t)hr);
         m_failed = true;
         return;
     }
 
-    ComPtr<IMFMediaBuffer> surface;
-    ComPtr<IMFMediaBuffer> buffer;
-    ComPtr<IMFSample> sample;
-    char const* step = "MFCreateDXGISurfaceBuffer";
-    hr = MFCreateDXGISurfaceBuffer(
-        __uuidof(ID3D11Texture2D), slot.encoderTexture.Get(), 0, FALSE, &surface
-    );
-    if (SUCCEEDED(hr)) {
-        step = "SetCurrentLength";
-        hr = surface->SetCurrentLength(state.frameLength);
-    }
-    if (SUCCEEDED(hr)) {
-        step = "SlotBuffer";
-        auto pool = state.slotPool;
-        hr = SlotBuffer::create(surface.Get(), [pool, slotIndex, generation] {
-            pool->release(slotIndex, generation);
-        }, &buffer);
-    }
-    if (SUCCEEDED(hr)) {
-        step = "MFCreateSample";
-        hr = MFCreateSample(&sample);
-    }
-    if (SUCCEEDED(hr)) {
-        step = "AddBuffer";
-        hr = sample->AddBuffer(buffer.Get());
-    }
-    if (SUCCEEDED(hr)) {
-        step = "SetSampleTime";
-        hr = sample->SetSampleTime(std::max<int64_t>(0, ptsUs - state.current->baseUs) * 10);
-    }
-    if (SUCCEEDED(hr)) {
-        step = "SetSampleDuration";
-        hr = sample->SetSampleDuration(10'000'000LL / state.fps);
-    }
-    if (SUCCEEDED(hr)) {
-        step = "WriteSample";
-        std::lock_guard lock(state.writerMutex);
-        hr = state.current->writer->WriteSample(state.current->videoStream, sample.Get());
-    }
+    hr = slot.sample->SetSampleTime(std::max<int64_t>(0, ptsUs - state.current->baseUs) * 10);
+    if (SUCCEEDED(hr)) hr = slot.sample->SetSampleDuration(10'000'000LL / state.fps);
     if (FAILED(hr)) {
-        state.slotPool->release(slotIndex, generation);
-        log::error("Media Foundation frame submission failed in {}: {:#x}", step, (uint32_t)hr);
+        log::error("Media Foundation frame timestamping failed: {:#x}", (uint32_t)hr);
         m_failed = true;
         return;
     }
-    state.writeStage.add(State::ticks() - converted);
+    state.nextSlot = (state.nextSlot + 1) % kSlots;
+    ++state.pendingFrames;
+    if (!state.handOff(kMaxPending)) {
+        m_failed = true;
+        return;
+    }
+    state.writeStage.add(handOffTime + State::ticks() - converted);
     state.finishFrame(m_dropped);
 }
 
