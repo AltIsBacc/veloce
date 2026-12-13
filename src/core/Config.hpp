@@ -26,6 +26,7 @@ namespace rec {
         bool saveBest = true;
         bool saveComplete = true;
         int minPercent = 50;
+        int keepLast = 3;
 
         void sanitize();
     };

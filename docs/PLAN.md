@@ -15,6 +15,7 @@ The main components in `src/core` are:
 | Component      | Responsibility                                               |
 | -------------- | ------------------------------------------------------------ |
 | `Recorder`     | Starts and stops recordings and names output files           |
+| `Clips`        | Names clip folders and trims old auto record clips           |
 | `Pacer`        | Limits capture to the target frame rate                      |
 | `Backend`      | Interface implemented by each platform's encoder             |
 | `AudioCapture` | Taps FMOD output into a ring buffer                          |
@@ -42,8 +43,10 @@ Each attempt is recorded to a temporary file and judged when it ends. The start 
 Kept clips are renamed to:
 
 ```
-<output folder>/<level name> (<level id>)/<timestamp>_<start>-<end>.mp4
+<output folder>/<level name> (<level id>)/<start>-<end>/<timestamp>.mp4
 ```
+
+Percentages are zero-padded to three digits. If **Keep last** is not zero, the oldest timestamp-named clips in that folder are then deleted until it holds no more than that many. Manual recordings go to a `manual` folder and are never trimmed.
 
 All other clips are deleted. Recording keeps running from one attempt to the next on every backend: the output switches to a new file and the previous file is finalized in the background.
 

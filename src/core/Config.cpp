@@ -61,6 +61,7 @@ Config loadConfig() {
 
 void AutoRecord::sanitize() {
     minPercent = std::clamp(minPercent, 0, 100);
+    keepLast = std::clamp(keepLast, 0, 1000);
 }
 
 AutoRecord loadAutoRecord() {
@@ -71,6 +72,7 @@ AutoRecord loadAutoRecord() {
     a.saveBest = store.getBool("auto-save-best", d.saveBest);
     a.saveComplete = store.getBool("auto-save-complete", d.saveComplete);
     a.minPercent = (int)std::clamp<int64_t>(store.getInt("auto-save-min-percent", d.minPercent), INT32_MIN, INT32_MAX);
+    a.keepLast = (int)std::clamp<int64_t>(store.getInt("auto-save-keep-last", d.keepLast), INT32_MIN, INT32_MAX);
     a.sanitize();
     return a;
 }
@@ -82,6 +84,7 @@ void storeAutoRecord(AutoRecord a) {
     store.setBool("auto-save-best", a.saveBest, false);
     store.setBool("auto-save-complete", a.saveComplete, false);
     store.setInt("auto-save-min-percent", a.minPercent, false);
+    store.setInt("auto-save-keep-last", a.keepLast, false);
     store.flush();
 }
 

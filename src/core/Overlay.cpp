@@ -350,6 +350,9 @@ void Overlay::buildPanel() {
         addAutoStepper("Save run %", &AutoRecord::minPercent, {0, 10, 25, 50, 75, 90, 100}, [](int64_t v) {
             return v == 0 ? std::string("OFF") : fmt::format("{}%", v);
         });
+        addAutoStepper("Keep last", &AutoRecord::keepLast, {0, 1, 2, 3, 5, 10, 20, 50}, [](int64_t v) {
+            return v == 0 ? std::string("ALL") : fmt::format("{}", v);
+        });
     });
     m_page = nullptr;
     m_buildTab = -1;

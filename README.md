@@ -24,7 +24,17 @@ On Android, tap the floating **REC** button to open the panel, adjust the option
 
 On Windows, press **F9** to start and stop recording. To use the on-screen button and configure auto record, enable **Floating overlay** in the mod settings.
 
-Recordings are saved to the `recordings` folder inside the mod's save directory unless you choose another **Output folder**. Recordings made while playing a level are grouped into one folder per level.
+Recordings are saved to the `recordings` folder inside the mod's save directory unless you choose another **Output folder**. Recordings are sorted like this:
+
+```
+<level name> (<level id>)/
+    026-051/            auto record, one folder per start and end percentage
+        <timestamp>.mp4
+    manual/             recordings you stop while in the level
+        <timestamp>.mp4
+manual/                 recordings you stop outside a level
+    <timestamp>.mp4
+```
 
 ### Auto record
 
@@ -35,6 +45,8 @@ With **Auto start** enabled, every attempt is recorded and then kept or discarde
 | Save new best   | It beats your normal mode best (not in practice mode or from a start position) |
 | Save complete   | The level is completed                                                 |
 | Save run %      | The run covers at least the chosen percentage of the level             |
+
+**Keep last** limits how many clips each percentage folder holds (3 by default, **ALL** for no limit). When a folder is over the limit, the oldest clips are permanently deleted, including completions. Renamed files are not counted or deleted, and manual recordings are never deleted.
 
 ## Settings
 

@@ -5,13 +5,14 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <string>
 #include <thread>
 
 class GJGameLevel;
 
 namespace rec {
-    // <root>/<level name> (<id>)/<timestamp>_<start>-<end>.mp4, creating the folder.
-    std::filesystem::path levelFile(GJGameLevel* level, std::filesystem::path const& root, int start, int end);
+    // <root>/<level name> (<id>)/<folder>/<timestamp>.mp4, creating the folders. A null level skips the level folder.
+    std::filesystem::path clipFile(GJGameLevel* level, std::filesystem::path const& root, std::string const& folder);
 
     class Recorder {
     public:
@@ -37,7 +38,6 @@ namespace rec {
     private:
         std::atomic_bool m_recording = false;
         bool m_silent = false;
-        int m_start = 0;
         std::filesystem::path m_file;
         std::unique_ptr<Backend> m_backend;
         Pacer m_pacer;

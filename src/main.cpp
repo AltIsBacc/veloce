@@ -2,6 +2,7 @@
 #include <functional>
 #include <Geode/Geode.hpp>
 #include "core/Overlay.hpp"
+#include "core/Clips.hpp"
 #include "core/Config.hpp"
 #include "core/MediaScan.hpp"
 #include "core/Recorder.hpp"
@@ -47,9 +48,11 @@ namespace {
             };
         }
 
-        auto dest = rec::levelFile(pl->m_level, s.dir, s.start, s.end);
+        auto target = rec::clipFile(pl->m_level, s.dir, rec::rangeFolder(s.start, s.end));
+        int keepLast = cfg.keepLast;
         Notification::create("Recording saved", NotificationIcon::Success)->show();
-        return [pending, dest] {
+        return [pending, target, keepLast] {
+            auto dest = rec::freeName(target);
             std::error_code ec;
             std::filesystem::rename(pending, dest, ec);
             if (ec) {
@@ -58,6 +61,10 @@ namespace {
             }
             log::info("Auto record saved {}", dest.string());
             rec::scanMedia(dest);
+            for (auto const& old : rec::trimClips(dest, keepLast)) {
+                log::info("Auto record removed {}", old.string());
+                rec::scanMedia(old);
+            }
         };
     }
 

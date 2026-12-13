@@ -23,4 +23,6 @@ Turn on **Auto start** in the panel to record every attempt. When an attempt end
 - **Save complete:** you finished the level
 - **Save run %:** your run covered at least that much of the level
 
-Saved clips are sorted into one folder per level.
+Saved clips are sorted into a folder per level, then a folder per start and end percentage. **Keep last** limits how many clips each of those holds (3 by default). The oldest are permanently deleted, including completions; rename a clip to keep it.
+
+Manual recordings go into a `manual` folder and are never deleted.

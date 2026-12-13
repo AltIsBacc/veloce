@@ -1,5 +1,6 @@
 #include "Recorder.hpp"
 #include "AudioCapture.hpp"
+#include "Clips.hpp"
 #include "MediaScan.hpp"
 #include <Geode/Geode.hpp>
 #include <ctime>
@@ -17,13 +18,17 @@ namespace {
     }
 }
 
-std::filesystem::path levelFile(GJGameLevel* level, std::filesystem::path const& root, int start, int end) {
-    std::string name = level->m_levelName;
-    std::erase_if(name, [](char c) { return c < 32 || std::string_view("<>:\"/\\|?*").contains(c); });
-    auto dir = root / fmt::format("{} ({})", name, level->m_levelID.value());
+std::filesystem::path clipFile(GJGameLevel* level, std::filesystem::path const& root, std::string const& folder) {
+    auto dir = root;
+    if (level) {
+        std::string name = level->m_levelName;
+        std::erase_if(name, [](char c) { return c < 32 || std::string_view("<>:\"/\\|?*").contains(c); });
+        dir /= fmt::format("{} ({})", name, level->m_levelID.value());
+    }
+    dir /= folder;
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
-    return dir / fmt::format("{}_{}-{}.mp4", stamp(), start, end);
+    return dir / fmt::format("{}.mp4", stamp());
 }
 
 Recorder& Recorder::get() { static Recorder r; return r; }
@@ -51,9 +56,6 @@ void Recorder::start(std::filesystem::path outFile) {
     m_silent = !outFile.empty();
     if (outFile.empty()) outFile = cfg.outDir / fmt::format("rec_{}.mp4", stamp());
     m_file = outFile;
-    auto pl = PlayLayer::get();
-    m_start = pl ? pl->getCurrentPercentInt() : 0;
-
     auto& audio = AudioCapture::get();
     if (cfg.audio) {
         cfg.audio = audio.start();
@@ -105,12 +107,11 @@ void Recorder::stop(std::function<void()> onClosed) {
         return;
     }
     auto saved = m_file;
-    if (auto pl = PlayLayer::get()) {
-        std::error_code ec;
-        auto dest = levelFile(pl->m_level, m_file.parent_path(), m_start, pl->getCurrentPercentInt());
-        std::filesystem::rename(m_file, dest, ec);
-        if (!ec) saved = dest;
-    }
+    auto pl = PlayLayer::get();
+    auto dest = freeName(clipFile(pl ? pl->m_level : nullptr, m_file.parent_path(), "manual"));
+    std::error_code renameError;
+    std::filesystem::rename(m_file, dest, renameError);
+    if (!renameError) saved = dest;
     scanMedia(saved);
     Notification::create("Recording saved", NotificationIcon::Success)->show();
 }
