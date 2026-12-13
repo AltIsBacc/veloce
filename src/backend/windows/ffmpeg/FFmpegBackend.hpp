@@ -25,6 +25,9 @@ namespace rec {
         bool roll(std::filesystem::path const& next, std::function<void()> const& onClosed) override;
         bool ok() const override { return !m_failed; }
         uint64_t dropped() const override { return m_dropped; }
+        std::string describe() const override {
+            return std::string("FFmpeg ") + m_encoder.name + " " + std::to_string(m_width) + "x" + std::to_string(m_height);
+        }
 
     private:
         static constexpr size_t kMaxClosing = 2;

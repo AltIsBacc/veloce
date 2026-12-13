@@ -26,3 +26,5 @@ Turn on **Auto start** in the panel to record every attempt. When an attempt end
 Saved clips are sorted into a folder per level, then a folder per start and end percentage. **Keep last** limits how many clips each of those holds (3 by default). The oldest are permanently deleted, including completions; rename a clip to keep it.
 
 Manual recordings go into a `manual` folder and are never deleted.
+
+The **Info** tab shows recording status and debug details such as the encoder and dropped frames.

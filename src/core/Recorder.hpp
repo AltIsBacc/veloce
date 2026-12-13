@@ -14,6 +14,12 @@ namespace rec {
     // <root>/<level name> (<id>)/<folder>/<timestamp>.mp4, creating the folders. A null level skips the level folder.
     std::filesystem::path clipFile(GJGameLevel* level, std::filesystem::path const& root, std::string const& folder);
 
+    struct RecorderStats {
+        std::string encoder;
+        uint64_t dropped = 0;
+        int captureFps = 0;
+    };
+
     class Recorder {
     public:
         static Recorder& get();
@@ -23,6 +29,8 @@ namespace rec {
         bool isRecording() const { return m_recording; }
         bool isSilent() const { return m_silent; }
         int64_t elapsedUs() const { return m_recording ? m_pacer.nowUs() : 0; }
+        // The current recording, or the last one while idle.
+        RecorderStats stats() const;
 
         void toggle();
         // A non-empty path records to it without notifications.
@@ -42,5 +50,10 @@ namespace rec {
         std::unique_ptr<Backend> m_backend;
         Pacer m_pacer;
         std::thread m_teardown;
+        std::string m_encoder;
+        uint64_t m_lastDropped = 0;
+        int64_t m_fpsSinceUs = 0;
+        int m_fpsFrames = 0;
+        int m_captureFps = 0;
     };
 }

@@ -39,6 +39,11 @@ Recorder::~Recorder() {
 
 void Recorder::toggle() { m_recording ? stop() : start(); }
 
+RecorderStats Recorder::stats() const {
+    if (!m_recording) return {m_encoder, m_lastDropped, 0};
+    return {m_encoder, m_backend->dropped(), m_captureFps};
+}
+
 void Recorder::start(std::filesystem::path outFile) {
     if (m_recording) return;
     if (m_teardown.joinable()) m_teardown.join();
@@ -70,6 +75,10 @@ void Recorder::start(std::filesystem::path outFile) {
     }
 
     m_backend = std::move(backend);
+    m_encoder = m_backend->describe();
+    m_fpsSinceUs = 0;
+    m_fpsFrames = 0;
+    m_captureFps = 0;
     m_pacer.start(cfg.fps);
     if (cfg.audio) audio.markSync();
     m_recording = true;
@@ -91,6 +100,7 @@ void Recorder::stop(std::function<void()> onClosed) {
     m_recording = false;
     AudioCapture::get().stop();
     int64_t end = m_pacer.nowUs();
+    m_lastDropped = m_backend->dropped();
     if (m_silent && m_backend->detachable()) {
         m_teardown = std::thread([backend = std::move(m_backend), end, onClosed = std::move(onClosed)] {
             backend->stop(end);
@@ -100,7 +110,8 @@ void Recorder::stop(std::function<void()> onClosed) {
         return;
     }
     m_backend->stop(end);
-    log::info("Recording stopped, dropped {} frames", m_backend->dropped());
+    m_lastDropped = m_backend->dropped();
+    log::info("Recording stopped, dropped {} frames", m_lastDropped);
     m_backend.reset();
     if (m_silent) {
         if (onClosed) onClosed();
@@ -122,6 +133,13 @@ void Recorder::onFrame() {
     int64_t pts;
     if (!m_pacer.tick(pts)) return;
     m_backend->submit(pts);
+
+    ++m_fpsFrames;
+    if (int64_t span = pts - m_fpsSinceUs; span >= 1'000'000) {
+        m_captureFps = (int)((m_fpsFrames * 1'000'000LL + span / 2) / span);
+        m_fpsFrames = 0;
+        m_fpsSinceUs = pts;
+    }
 
     if (!m_backend->ok()) {
         log::error("Backend failed, stopping recording");

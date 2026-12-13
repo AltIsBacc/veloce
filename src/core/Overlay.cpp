@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <filesystem>
 
 using namespace geode::prelude;
 
@@ -34,6 +35,10 @@ namespace {
     constexpr float kTabH = 26.f;
     constexpr float kBtnW = 28.f;
     constexpr float kValueW = 56.f;
+    constexpr float kInfoRowH = 14.f;
+    constexpr float kInfoValueW = 165.f;
+    constexpr float kInfoScale = 0.5f;
+    constexpr float kInfoRefresh = 0.5f;
 
     constexpr float kPressScale = 0.94f;
     constexpr float kIdleDelay = 1.f;
@@ -61,7 +66,8 @@ namespace {
     constexpr ccColor4B kStopColor{200, 30, 30, 235};
     constexpr ccColor4B kValueColor{30, 30, 36, 230};
     constexpr ccColor4B kTabActiveColor{55, 105, 200, 240};
-    constexpr std::array<char const*, 2> kTabNames{"Record", "Auto"};
+    constexpr std::array<char const*, 3> kTabNames{"Record", "Auto", "Info"};
+    constexpr int kInfoTab = 2;
     constexpr ccColor4B kLockedColor{40, 40, 44, 140};
     constexpr ccColor4B kIdleBubble{0, 0, 0, 150};
     constexpr ccColor4B kRecBubble{200, 30, 30, 220};
@@ -206,6 +212,84 @@ void Overlay::addLabel(char const* text) {
     label->setAnchorPoint({0.f, 0.5f});
     label->setPosition({kSideW + kInset + kPad, m_y + kRowH / 2});
     (m_page ? m_page : m_panel)->addChild(label, 1);
+}
+
+void Overlay::addInfoRow(char const* title, std::function<std::string()> value) {
+    m_y -= kInfoRowH;
+
+    auto name = CCLabelBMFont::create(title, "chatFont.fnt");
+    name->setScale(kInfoScale);
+    name->setAnchorPoint({0.f, 0.5f});
+    name->setPosition({kSideW + kInset + kPad, m_y + kInfoRowH / 2});
+    name->setColor({170, 170, 185});
+    m_page->addChild(name, 1);
+
+    auto text = CCLabelBMFont::create("", "chatFont.fnt");
+    text->setAnchorPoint({1.f, 0.5f});
+    text->setPosition({kPanelW - kInset - kPad, m_y + kInfoRowH / 2});
+    m_page->addChild(text, 1);
+
+    m_info.push_back({text, std::move(value), {}});
+}
+
+void Overlay::addInfoPage() {
+    addInfoRow("Status", [] {
+        auto& r = Recorder::get();
+        if (!r.isRecording()) return std::string("Idle");
+        int second = (int)(r.elapsedUs() / 1'000'000);
+        return fmt::format("{} {:02}:{:02}", r.isSilent() ? "Auto record" : "Recording", second / 60, second % 60);
+    });
+    addInfoRow("Encoder", [] {
+        auto encoder = Recorder::get().stats().encoder;
+        return encoder.empty() ? std::string("-") : encoder;
+    });
+    addInfoRow("Settings", [] {
+        auto cfg = loadConfig();
+        return fmt::format("{} fps, {} Mb/s, {}{}", cfg.fps, cfg.bitrateMbps, cfg.codec, cfg.audio ? ", audio" : "");
+    });
+    addInfoRow("Capture FPS", [] {
+        int fps = Recorder::get().stats().captureFps;
+        return fps > 0 ? fmt::format("{}", fps) : std::string("-");
+    });
+    addInfoRow("Dropped", [] { return fmt::format("{}", Recorder::get().stats().dropped); });
+    addInfoRow("Game FPS", [this] {
+        return m_frameTime > 0.f ? fmt::format("{:.0f}", 1.f / m_frameTime) : std::string("-");
+    });
+    addInfoRow("Window", [] {
+        auto size = CCDirector::get()->getOpenGLView()->getFrameSize();
+        return fmt::format("{}x{}", (int)size.width, (int)size.height);
+    });
+    addInfoRow("Free space", [] {
+        std::error_code ec;
+        auto space = std::filesystem::space(loadConfig().outDir, ec);
+        return ec ? std::string("-") : fmt::format("{:.1f} GB", space.available / 1073741824.0);
+    });
+    addInfoRow("Folder", [] { return geode::utils::string::pathToString(loadConfig().outDir); });
+    addInfoRow("Version", [] {
+#ifdef GEODE_IS_WINDOWS
+        char const* platform = "Windows";
+#elif defined(GEODE_IS_ANDROID)
+        char const* platform = "Android";
+#else
+        char const* platform = "unsupported";
+#endif
+        return fmt::format("{}, {}@{}, {}", Mod::get()->getVersion().toVString(), VELOCE_BRANCH, VELOCE_COMMIT, platform);
+    });
+}
+
+void Overlay::refreshInfo(float dt) {
+    m_frameTime = m_frameTime > 0.f ? m_frameTime + (dt - m_frameTime) * 0.05f : dt;
+    m_infoAge += dt;
+    if (!m_open || m_tab != kInfoTab || m_infoAge < kInfoRefresh) return;
+    m_infoAge = 0.f;
+
+    for (auto& row : m_info) {
+        auto value = row.value();
+        if (value == row.shown) continue;
+        row.shown = std::move(value);
+        row.label->setString(row.shown.c_str());
+        row.label->limitLabelWidth(kInfoValueW, kInfoScale, 0.1f);
+    }
 }
 
 void Overlay::addStepperRow(char const* title, std::function<int64_t()> get, std::function<void(int64_t)> set, std::vector<int64_t> presets, std::function<std::string(int64_t)> format) {
@@ -354,6 +438,7 @@ void Overlay::buildPanel() {
             return v == 0 ? std::string("ALL") : fmt::format("{}", v);
         });
     });
+    addPage([this] { addInfoPage(); });
     m_page = nullptr;
     m_buildTab = -1;
 
@@ -531,6 +616,7 @@ void Overlay::render() {
     float dt = std::min(CCDirector::get()->getActualDeltaTime(), 0.1f);
     layout(dt);
     animate(dt);
+    refreshInfo(dt);
     this->visit();
 }
 

@@ -13,6 +13,7 @@ namespace rec {
         bool roll(std::filesystem::path const& next, std::function<void()> const& onClosed) override;
         bool ok() const override;
         uint64_t dropped() const override;
+        std::string describe() const override;
 
     private:
         std::unique_ptr<Backend> m_active;

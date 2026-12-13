@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <string>
 
 namespace rec {
     class Backend {
@@ -21,6 +22,7 @@ namespace rec {
 
         virtual bool ok() const { return true; }
         virtual uint64_t dropped() const { return 0; }
+        virtual std::string describe() const { return {}; }
     };
 
     std::unique_ptr<Backend> createBackend();

@@ -8,6 +8,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -28,6 +29,7 @@ namespace rec {
         bool detachable() const override { return true; }
         bool ok() const override { return !m_failed; }
         uint64_t dropped() const override { return m_dropped; }
+        std::string describe() const override { return "MediaCodec " + std::to_string(m_encW) + "x" + std::to_string(m_encH); }
 
     private:
         bool openCodec(Config const& cfg, int w, int h, bool highProfile);

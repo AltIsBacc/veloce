@@ -46,6 +46,12 @@ namespace rec {
             bool locked = false;
         };
 
+        struct InfoRow {
+            cocos2d::CCLabelBMFont* label = nullptr;
+            std::function<std::string()> value;
+            std::string shown;
+        };
+
         static Overlay* instance();
         static void setText(Widget& w, std::string const& text);
         static void setColor(Widget& w, cocos2d::ccColor4B color);
@@ -64,6 +70,9 @@ namespace rec {
         void buildPanel();
         void addWidget(cocos2d::CCRect rect, float scale, std::function<void()> onTap, std::function<void(Widget&)> update);
         void addLabel(char const* text);
+        void addInfoRow(char const* title, std::function<std::string()> value);
+        void addInfoPage();
+        void refreshInfo(float dt);
         void addStepper(char const* title, char const* key, std::vector<int64_t> presets);
         void addStepperRow(char const* title, std::function<int64_t()> get, std::function<void(int64_t)> set, std::vector<int64_t> presets, std::function<std::string(int64_t)> format);
         void addAutoStepper(char const* title, int AutoRecord::*field, std::vector<int64_t> presets, std::function<std::string(int64_t)> format);
@@ -99,6 +108,9 @@ namespace rec {
         cocos2d::CCPoint m_panelPos;
         cocos2d::CCRect m_titleRect;
         std::vector<Widget> m_widgets;
+        std::vector<InfoRow> m_info;
+        float m_infoAge = 1.f;
+        float m_frameTime = 0.f;
         float m_y = 0.f;
         Spring m_openSpring;
         int m_pressed = -1;

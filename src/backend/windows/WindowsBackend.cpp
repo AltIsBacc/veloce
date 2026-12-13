@@ -42,4 +42,8 @@ uint64_t WindowsBackend::dropped() const {
     return m_active ? m_active->dropped() : 0;
 }
 
+std::string WindowsBackend::describe() const {
+    return m_active ? m_active->describe() : std::string{};
+}
+
 }

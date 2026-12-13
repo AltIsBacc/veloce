@@ -1184,6 +1184,11 @@ bool MediaFoundationBackend::roll(std::filesystem::path const& next, std::functi
     return m_state->beginRoll(next, onClosed);
 }
 
+std::string MediaFoundationBackend::describe() const {
+    if (!m_state) return "Media Foundation";
+    return "Media Foundation " + std::to_string(m_state->width) + "x" + std::to_string(m_state->height);
+}
+
 void MediaFoundationBackend::stop(int64_t) {
     if (!m_state) return;
     release(true);

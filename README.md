@@ -48,6 +48,8 @@ With **Auto start** enabled, every attempt is recorded and then kept or discarde
 
 **Keep last** limits how many clips each percentage folder holds (3 by default, **ALL** for no limit). When a folder is over the limit, the oldest clips are permanently deleted, including completions. Renamed files are not counted or deleted, and manual recordings are never deleted.
 
+The overlay's **Info** tab shows the recording status, encoder, capture and game frame rates, dropped frames, free space and output folder. Include it when you report a problem.
+
 ## Settings
 
 | Setting           | Default                    | Description                                              |

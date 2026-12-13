@@ -18,6 +18,7 @@ namespace rec {
         bool roll(std::filesystem::path const& next, std::function<void()> const& onClosed) override;
         bool ok() const override { return !m_failed; }
         uint64_t dropped() const override { return m_dropped; }
+        std::string describe() const override;
 
     private:
         struct State;
