@@ -264,7 +264,10 @@ void Overlay::addInfoPage() {
         auto space = std::filesystem::space(loadConfig().outDir, ec);
         return ec ? std::string("-") : fmt::format("{:.1f} GB", space.available / 1073741824.0);
     });
-    addInfoRow("Folder", [] { return geode::utils::string::pathToString(loadConfig().outDir); });
+    addInfoRow("Folder", [] {
+        auto dir = loadConfig().outDir.u8string();
+        return std::string(dir.begin(), dir.end());
+    });
     addInfoRow("Version", [] {
 #ifdef GEODE_IS_WINDOWS
         char const* platform = "Windows";
