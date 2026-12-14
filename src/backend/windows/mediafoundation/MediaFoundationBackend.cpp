@@ -231,6 +231,7 @@ struct MediaFoundationBackend::State {
     GLuint resolveFramebuffer = 0;
     GLuint resolveTexture = 0;
     LUID adapterLuid{};
+    UINT adapterVendor = 0;
     std::mutex writerMutex;
     TaskQueue preparer;
     TaskQueue closer;
@@ -290,6 +291,7 @@ struct MediaFoundationBackend::State {
             interopDevice = openInteropDevice(device.Get());
             if (interopDevice) {
                 adapterLuid = desc.AdapterLuid;
+                adapterVendor = desc.VendorId;
                 break;
             }
             device.Reset();
@@ -299,8 +301,8 @@ struct MediaFoundationBackend::State {
             return false;
         }
         log::info(
-            "Using OpenGL-compatible DXGI adapter LUID {:#x}:{:#x}",
-            (uint32_t)adapterLuid.HighPart, adapterLuid.LowPart
+            "Using OpenGL-compatible DXGI adapter LUID {:#x}:{:#x}, vendor {:#x}",
+            (uint32_t)adapterLuid.HighPart, adapterLuid.LowPart, adapterVendor
         );
 
         ComPtr<ID3D10Multithread> multithread;
@@ -715,19 +717,13 @@ struct MediaFoundationBackend::State {
         return SUCCEEDED(hr) && count > 0;
     }
 
-    void configureLowLatency(Segment& seg) {
+    void disableBFrames(Segment& seg) {
         ComPtr<ICodecAPI> codecApi;
         HRESULT hr = seg.writer->GetServiceForStream(seg.videoStream, GUID_NULL, __uuidof(ICodecAPI), (void**)&codecApi);
         if (FAILED(hr) || !codecApi) {
             log::debug("Video encoder does not expose ICodecAPI: {:#x}", (uint32_t)hr);
             return;
         }
-
-        VARIANT lowLatency{};
-        lowLatency.vt = VT_BOOL;
-        lowLatency.boolVal = VARIANT_TRUE;
-        hr = codecApi->SetValue(&CODECAPI_AVLowLatencyMode, &lowLatency);
-        if (FAILED(hr)) log::debug("Video encoder rejected low latency mode: {:#x}", (uint32_t)hr);
 
         VARIANT bFrames{};
         bFrames.vt = VT_UI4;
@@ -773,7 +769,7 @@ struct MediaFoundationBackend::State {
             log::warn("Media Foundation rejected D3D11 NV12 video input: {:#x}", (uint32_t)hr);
             return false;
         }
-        configureLowLatency(seg);
+        disableBFrames(seg);
 
         if (!audio) return true;
 
@@ -817,11 +813,10 @@ struct MediaFoundationBackend::State {
 
     std::unique_ptr<Segment> createSegment(std::filesystem::path const& file) {
         ComPtr<IMFAttributes> attributes;
-        HRESULT hr = MFCreateAttributes(&attributes, 4);
+        HRESULT hr = MFCreateAttributes(&attributes, 3);
         if (FAILED(hr)) return nullptr;
         hr = attributes->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
         if (SUCCEEDED(hr)) hr = attributes->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
-        if (SUCCEEDED(hr)) hr = attributes->SetUINT32(MF_LOW_LATENCY, TRUE);
         if (SUCCEEDED(hr)) hr = attributes->SetUnknown(MF_SINK_WRITER_D3D_MANAGER, deviceManager.Get());
         if (FAILED(hr)) {
             log::warn("Cannot configure the Media Foundation D3D11 path: {:#x}", (uint32_t)hr);
